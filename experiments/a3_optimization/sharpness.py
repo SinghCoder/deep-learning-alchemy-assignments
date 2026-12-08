@@ -15,17 +15,29 @@ the training loss at every update under history(...).losses.
 """
 
 import statistics
+from collections.abc import Iterable
 
-from train import checked_train_config, training_run_name
+from train import TrainConfig, checked_train_config, training_run_name
 
 THRESHOLDS = {"raw": 2.0, "pre": 38.0}
 
 
-class History(list):
-    losses: list  # (update, training loss) at every update
+# MetricRow stores numeric W&B metrics after filtering out missing/non-numeric values.
+MetricRow = dict[str, int | float]
 
 
-def history(config):
+class History(list[MetricRow]):
+    """Sharpness samples plus the complete per-update training-loss series."""
+
+    # Loss observations are pairs of optimizer step and training loss.
+    losses: list[tuple[int, float]]
+
+    def __init__(self, rows: Iterable[MetricRow] = ()) -> None:
+        super().__init__(rows)
+        self.losses = []
+
+
+def history(config: TrainConfig) -> History:
     import wandb
 
     config = checked_train_config(config)
@@ -34,25 +46,41 @@ def history(config):
     if not runs:
         raise LookupError(f"No wandb run named {name}")
     run = max(runs, key=lambda r: r.created_at)
-    rows, losses = {}, {}
+    rows: dict[int, MetricRow] = {}
+    losses: dict[int, float] = {}
     for r in run.scan_history():
         step = r.get("optimizer_step")
-        if step is None:
+        if not isinstance(step, int):
             continue
-        if r.get("train_loss") is not None:
-            losses[step] = r["train_loss"]
-        sharpness = {k.removeprefix("logging/sharpness/"): v for k, v in r.items()
-                     if k.startswith("logging/sharpness/") and v is not None}
+        train_loss = r.get("train_loss")
+        if isinstance(train_loss, (int, float)):
+            losses[step] = float(train_loss)
+        sharpness = {
+            k.removeprefix("logging/sharpness/"): v
+            for k, v in r.items()
+            if k.startswith("logging/sharpness/") and isinstance(v, (int, float))
+        }
         if "lambda_max" in sharpness or "lambda_max_pre" in sharpness:
-            rows[step] = {"step": step, "lr": r.get("learning_rate"), **sharpness}
+            row: MetricRow = {"step": step, **sharpness}
+            learning_rate = r.get("learning_rate")
+            if isinstance(learning_rate, (int, float)):
+                row["lr"] = float(learning_rate)
+            rows[step] = row
     out = History(rows[s] for s in sorted(rows))
     for row in out:
-        row["train_loss"] = losses.get(row["step"])
+        if (train_loss := losses.get(int(row["step"]))) is not None:
+            row["train_loss"] = train_loss
     out.losses = sorted(losses.items())
     return out
 
 
-def summarize(rows, kind="raw", loss_floor=1.0, settle=100, start=0):
+def summarize(
+    rows: History,
+    kind: str = "raw",
+    loss_floor: float = 1.0,
+    settle: int = 100,
+    start: int = 0,
+) -> dict[str, int | float | None]:
     """For full-batch runs.
 
     crossing: first measured update at or after `start` with eta * lambda above
@@ -67,7 +95,12 @@ def summarize(rows, kind="raw", loss_floor=1.0, settle=100, start=0):
     crossing = next((r["step"] for r in m if r[key] > threshold), None)
     out = {"initial": m[0][key] if m else None, "crossing": crossing, "plateau": None}
     if crossing is not None:
-        plateau = [r[key] for r in m if r["step"] >= crossing + settle and (r["train_loss"] or 0) > loss_floor]
+        plateau = [
+            r[key]
+            for r in m
+            if r["step"] >= crossing + settle
+            and (r.get("train_loss", 0) > loss_floor)
+        ]
         out["plateau"] = statistics.median(plateau) if plateau else None
     if kind == "raw":
         out["exit"] = next((r["step"] for i, r in enumerate(m) if crossing is not None and r["step"] > crossing
@@ -82,7 +115,13 @@ def summarize(rows, kind="raw", loss_floor=1.0, settle=100, start=0):
     return out
 
 
-def window_median(rows, config, lo_tokens, hi_tokens, key="eta_lambda_pre"):
+def window_median(
+    rows: History,
+    config: TrainConfig,
+    lo_tokens: float,
+    hi_tokens: float,
+    key: str = "eta_lambda_pre",
+) -> float | None:
     """For minibatch runs: median of `key` over measurements taken between
     lo_tokens and hi_tokens training tokens (e.g. 100e6, 200e6). Start lo_tokens
     after warmup (about 6.2M tokens in minibatch())."""

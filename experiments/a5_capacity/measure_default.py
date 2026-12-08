@@ -3,20 +3,23 @@ import json
 from pathlib import Path
 import torch
 from . import p1_depth_width as references
-from .diagnostics import measure_model, signal_profile
+from .diagnostics import ModelReport, measure_model, signal_profile
 
 DEPTH, WIDTH = 8, 512
 OUTPUT = Path('results/a5_capacity/reference_d8.json')
 
 
-def measure(depth=DEPTH, width=WIDTH, root=references.SHARED_ROOT, device='cuda'):
+def measure(depth: int = DEPTH, width: int = WIDTH,
+            root: str | Path = references.SHARED_ROOT,
+            device: str = 'cuda') -> ModelReport:
     from data import load_token_dataset, dclm_val_dataset
     run = references.best(depth, width, root=root)
     model = references.load_model(run, root=root, device=device)
     validation = load_token_dataset(dclm_val_dataset(), role='val', data_seed=42)
     tokens = torch.as_tensor(validation[:8]['input_ids'].astype('int64'), device=device)
-    result = measure_model(model, tokens[:, :128])
-    result.update(reference=run['url'], cell_id=run['cell_id'])
+    result: ModelReport = measure_model(model, tokens[:, :128])
+    result['reference'] = run['url']
+    result['cell_id'] = run['cell_id']
     result['signals'] = signal_profile(model, tokens[:2, :128])
     return result
 

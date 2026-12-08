@@ -1,15 +1,18 @@
 """DNA vocabulary, attention-only dropout, and the A5 architecture carryovers."""
 
 import torch
+from pathlib import Path
+from typing import cast
 from modeling import AutoregressiveLM, initialize_model
 from experiments.a5_capacity.p1_depth_width import architecture
-from .common import VOCAB, reference
+from .common import Config, VOCAB, reference
 
 
-def build(config, root=None):
+def build(config: Config, root: str | Path | None = None) -> AutoregressiveLM:
     c = config
     shape = architecture(c.depth, c.width, vocab=len(VOCAB), context=c.context)
     torch.manual_seed(c.seed)
+    model: AutoregressiveLM
     if c.architecture == 'moe':
         from experiments.a5_capacity.p3_moe import MoELM
 
@@ -24,18 +27,20 @@ def build(config, root=None):
         raise ValueError('Use dense/moe/loop, or add your own architecture here.')
     torch.manual_seed(c.seed)
     initialize_model(model)
-    if hasattr(model, 'post_initialize'):
-        model.post_initialize()
+    post_initialize = getattr(model, 'post_initialize', None)
+    if callable(post_initialize):
+        post_initialize()
     # Match the DNA experiments' Llama3 frequency scaling, locally to A6.
-    inv = model.model.rotary_emb.inv_freq
+    llama_model = model.model
+    inv = cast(torch.Tensor, llama_model.rotary_emb.inv_freq)
     wavelength = 2 * torch.pi / inv
     smooth = (8192 / wavelength - 1) / 3
-    model.model.rotary_emb.inv_freq = torch.where(
+    llama_model.rotary_emb.inv_freq = torch.where(
         wavelength > 8192,
         inv / 32,
         torch.where(wavelength >= 2048, (1 - smooth) * inv / 32 + smooth * inv, inv),
     )
-    for block in model.model.layers:
+    for block in llama_model.layers:
         block.self_attn.dropout = c.attention_dropout  # Residual dropout stays zero.
     if c.initialization != 'random':
         state = torch.load(

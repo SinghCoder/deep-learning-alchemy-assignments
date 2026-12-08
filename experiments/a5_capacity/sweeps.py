@@ -1,10 +1,22 @@
 """Short editable experiment definitions. Use the native recipe for local GPU or Modal runs."""
 from dataclasses import replace
 from copy import deepcopy
+from typing import Any, Protocol, cast
+from json_types import JSONObject
+from modeling import AutoregressiveLM
+from torch import nn
+from torch.optim import Optimizer
+from torch.utils.hooks import RemovableHandle
+from model_config import LMConfig
 from train import TrainConfig
 from .p1_depth_width import architecture
 
-VARIANTS = {
+
+class _StepFinisher(Protocol):
+    """Optional model hook invoked after each optimizer update."""
+    def finish_step(self) -> None: ...
+
+VARIANTS: dict[str, tuple[str | None, JSONObject]] = {
     'dense': (None, {}),
     'mos': ('experiments.a5_capacity.p2_readout:HeadLM', dict(method='mos')),
     'sigsoftmax': ('experiments.a5_capacity.p2_readout:HeadLM', dict(method='sigsoftmax')),
@@ -28,9 +40,12 @@ for rank in (32, 64, 128, 256):
 # P4(a): eight applications, with different numbers of distinct core blocks.
 for passes in (1, 2, 3, 6):
     VARIANTS[f'loop-r{passes}'] = ('experiments.a5_capacity.p4_looping:LoopLM', dict(passes=passes))
-for key, extra in [('boundary-norm', dict(boundary_norm=True)),
-                   ('recall', dict(recall=1.)),
-                   ('norm-recall', dict(boundary_norm=True, recall=1.))]:
+loop_variants: list[tuple[str, JSONObject]] = [
+    ('boundary-norm', {'boundary_norm': True}),
+    ('recall', {'recall': 1.}),
+    ('norm-recall', {'boundary_norm': True, 'recall': 1.}),
+]
+for key, extra in loop_variants:
     VARIANTS['loop-'+key] = ('experiments.a5_capacity.p4_looping:LoopLM', dict(passes=6, **extra))
 
 # P4(d): three distinct blocks; R core applications gives total depth R+2.
@@ -46,7 +61,8 @@ for name, tied, target in [('loop-to-unique', True, 'unique'),
                       dict(passes=6, tied=tied, switch_step=4688, switch_to=target))
 
 
-def config(name='dense', lr=.003, *, depth=8, width=None, **overrides):
+def config(name: str = 'dense', lr: float = .003, *, depth: int = 8,
+           width: int | None = None, **overrides: object) -> TrainConfig:
     builder, kwargs = VARIANTS[name]
     cfg = TrainConfig(model_config=architecture(depth, width or 64*depth),
                       model_builder=builder, model_builder_kwargs=deepcopy(kwargs),
@@ -54,10 +70,11 @@ def config(name='dense', lr=.003, *, depth=8, width=None, **overrides):
                       torch_compile_mode='default',
                       run_name=f'a5-{name}-d{depth}-w{width or 64*depth}-lr{lr:g}',
                       wandb_tags=('a5', 'student', name))
-    return replace(cfg, **overrides)
+    # TrainConfig overrides are open-ended and validated by the trainer.
+    return replace(cfg, **cast(Any, overrides))
 
 
-def train(config):
+def train(config: TrainConfig) -> AutoregressiveLM:
     """Install the model's update hook without changing the shared trainer."""
     import train as native
     switching = config.model_builder_kwargs.get('switch_step') is not None
@@ -68,11 +85,14 @@ def train(config):
         if torch.cuda.device_count() > 1:
             raise ValueError('Architecture switching currently supports one visible GPU.')
     original = native.build_optimizer
-    hooks = []
-    def build(model, *args, **kwargs):
-        optimizer = original(model, *args, **kwargs)
+    hooks: list[RemovableHandle] = []
+    def build(model: nn.Module, optimizer_name: str, learning_rate: float,
+              weight_decay: float, beta1: float, beta2: float) -> Optimizer:
+        optimizer = original(model, optimizer_name, learning_rate, weight_decay, beta1, beta2)
         if hasattr(model, 'attach_optimizer') and switching:
-            hooks.extend(model.attach_optimizer(optimizer))
+            from .p4_looping import LoopLM
+            loop_model = cast(LoopLM, model)
+            hooks.extend(loop_model.attach_optimizer(optimizer))
             if switching:
                 # Measure both sides of the same update, on the native held-out set.
                 import json
@@ -80,7 +100,7 @@ def train(config):
                 val = native.load_token_dataset(config.val_dataset, role='val', data_seed=config.data_seed)
                 batches = native.create_batches(val, config.batch_size // config.num_micro_batches)
                 path = Path(config.model_dir) / native.training_run_name(config) / 'switch_metrics.json'
-                def observe(model, phase):
+                def observe(model: LoopLM, phase: str) -> None:
                     loss = float(native.evaluate(model, batches, config, next(model.parameters()).device))
                     record = dict(phase=phase, completed_steps=model.completed_steps, loss=loss,
                                   tied=model.tied, parameters=sum(p.numel() for p in model.parameters()))
@@ -92,35 +112,37 @@ def train(config):
                     if config.wandb_online:
                         import wandb
                         wandb.log({f'switch/{phase}_val_loss':loss, 'optimizer_step':model.completed_steps-1})
-                model.switch_observer = observe
+                setattr(loop_model, 'switch_observer', observe)
         elif hasattr(model, 'finish_step'):
-            optimizer.register_step_post_hook(lambda *unused: model.finish_step())
+            finish_step = cast(_StepFinisher, model).finish_step
+            optimizer.register_step_post_hook(lambda *unused: finish_step())
         return optimizer
     native.build_optimizer = build
     try:
-        return native.train(config)
+        return cast(AutoregressiveLM, native.train(config))
     finally:
         native.build_optimizer = original
         for hook in hooks:
             hook.remove()
 
 
-def run(config):
+def run(config: TrainConfig) -> dict[str, str]:
     """Modal worker; regenerate SpamLang because host caches are not uploaded."""
     from modal_utils import MODAL_MODEL_DIR, user_volume
     if config.train_dataset.tag == 'spam':
         from .p2_readout import training_config
-        data = training_config(config.model_config.vocab_size, config.model_config.hidden_size,
+        model_config = cast(LMConfig, config.model_config)
+        data = training_config(model_config.vocab_size, model_config.hidden_size,
                                root='/tmp/a5_capacity/spam')
         config = replace(config, train_dataset=data.train_dataset, val_dataset=data.val_dataset)
     try:
         train(replace(config, model_dir=str(MODAL_MODEL_DIR)))
-        return dict(run_name=config.run_name, checkpoint=str(MODAL_MODEL_DIR/config.run_name))
+        return dict(run_name=cast(str, config.run_name), checkpoint=str(MODAL_MODEL_DIR/cast(str, config.run_name)))
     finally:
         user_volume.commit()
 
 
-def launch(config, gpu='H100'):
+def launch(config: TrainConfig, gpu: str = 'H100') -> str:
     import modal
     from modal_utils import app, build_image, VOLUME_MOUNTS, MODAL_ENVIRONMENT, secrets
     remote = app.function(image=build_image(), volumes=VOLUME_MOUNTS,
@@ -132,12 +154,15 @@ def launch(config, gpu='H100'):
         return call.object_id
 
 
-def launch_one(name='dense', lr=.003, *, local=False, dry_run=False, **overrides):
-    cfg = config(name, lr, **overrides)
+def launch_one(name: str = 'dense', lr: float = .003, *, local: bool = False,
+               dry_run: bool = False, **overrides: object) -> AutoregressiveLM | TrainConfig | str:
+    cfg = config(name, lr, **cast(Any, overrides))
     if dry_run:
         print(cfg)
         return cfg
-    return train(cfg) if local else launch(cfg)
+    if local:
+        return train(cfg)
+    return launch(cfg)
 
 
 if __name__ == '__main__':

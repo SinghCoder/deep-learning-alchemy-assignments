@@ -5,6 +5,9 @@ import json
 import os
 from pathlib import Path
 import numpy as np
+from numpy.typing import NDArray
+from ._types import JSONValue, RunBundle, TokenArray
+from typing import cast, Sequence
 
 REFERENCE_ROOT = Path(os.environ.get('A6_REFERENCE_ROOT', '/root/shared_data/a6_generalization/v1'))
 SAMPLE_COUNTS = (1000, 3000, 10000, 30000)
@@ -55,7 +58,7 @@ class Config:
     context: int = 1024
 
 
-def reference(path, root=None):
+def reference(path: str | Path, root: str | Path | None = None) -> Path:
     path = Path(root or REFERENCE_ROOT) / path
     if not path.is_file():
         raise FileNotFoundError(
@@ -64,15 +67,15 @@ def reference(path, root=None):
     return path
 
 
-def json_file(path, root=None):
-    return json.loads(reference(path, root).read_text())
+def json_file(path: str | Path, root: str | Path | None = None) -> JSONValue:
+    return cast(JSONValue, json.loads(reference(path, root).read_text()))
 
 
-def manifest(root=None):
-    return json_file('manifest.json', root)
+def manifest(root: str | Path | None = None) -> dict[str, JSONValue]:
+    return cast(dict[str, JSONValue], json_file('manifest.json', root))
 
 
-def data(config, root=None):
+def data(config: Config, root: str | Path | None = None) -> tuple[TokenArray, TokenArray]:
     train = np.load(reference('splits/target_30k.npy', root), mmap_mode='r')
     validation = np.load(reference('splits/validation.npy', root), mmap_mode='r')
     if not 0 < config.ntrain <= min(30000, len(train)):
@@ -80,7 +83,7 @@ def data(config, root=None):
     return train[: config.ntrain, : config.context], validation[:, : config.context]
 
 
-def runs(name):
+def runs(name: str) -> RunBundle:
     """Small supplied run bundles are tracked here; large assets use the mount."""
     path = Path(__file__).with_name('references') / (name + '.json')
     bundle = (
@@ -88,14 +91,16 @@ def runs(name):
         if path.is_file()
         else json_file('references/' + name + '.json')
     )
+    if not isinstance(bundle, dict):
+        raise TypeError(f'{name}: reference bundle must be a JSON object.')
     if bundle.get('ready') is False:
         raise RuntimeError(
             f'{name}: reference runs are incomplete; see references/READINESS.json.'
         )
-    return bundle
+    return cast(RunBundle, bundle)
 
 
-def nucleotide_noise(indices, seed=42):
+def nucleotide_noise(indices: Sequence[int], seed: int = 42) -> NDArray[np.uint8]:
     """Exact pretraining control: per-sequence IID A/C/G/T, BOS at position0."""
     rows = []
     for index in indices:

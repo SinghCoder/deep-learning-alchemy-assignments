@@ -19,7 +19,7 @@ RUNS = [
 # types by passing `gpu=...` to launch_training_jobs from a local experiment.
 
 
-def main():
+def main() -> None:
     launch_training_jobs(RUNS)
 
 

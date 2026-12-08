@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TypedDict
+
 import modal
 
 from data import DEFAULT_DATA_SEED, TRAIN_SPLIT_NAME, dclm_train_dataset, load_token_dataset
@@ -23,8 +25,17 @@ TOKENIZER_SUBFOLDER = "tokenizers"
 app = modal.App("dl-alchemy-data-row-inspector")
 
 
+class DataRowResult(TypedDict):
+    """Decoded view of one tokenized training-data row."""
+
+    dataset_path: str  # Location of the loaded dataset.
+    token_ids: list[int]  # Token IDs returned by the dataset.
+    pieces: list[str]  # SentencePiece label corresponding to each ID.
+    text: str  # Text decoded from the selected token IDs.
+
+
 @app.function(image=build_image(), volumes=VOLUME_MOUNTS, timeout=10 * 60)
-def inspect_data_row():
+def inspect_data_row() -> DataRowResult:
     from huggingface_hub import hf_hub_download
     import sentencepiece as spm
 

@@ -10,7 +10,7 @@ RUNS = [
 # TODO: Add additional runs that test the loss-curve factors you want to study.
 
 
-def main():
+def main() -> None:
     launch_training_jobs(RUNS)
 
 

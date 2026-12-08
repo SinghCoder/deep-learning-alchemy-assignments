@@ -2,9 +2,13 @@
 
 import itertools
 import numpy as np
+from numpy.typing import NDArray
+from collections.abc import Mapping, Sequence
+from numpy.typing import ArrayLike
+from ._types import FloatArray
 
 
-def power_law(x, y):
+def power_law(x: ArrayLike, y: ArrayLike) -> dict[str, float]:
     """Descriptive L(x)=C+A*x**(-alpha); short curves may not identify C."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     if len(x) < 3 or x.shape != y.shape or np.any(x <= 0) or not np.isfinite(y).all():
@@ -23,17 +27,18 @@ def power_law(x, y):
     return dict(amplitude=best[1], exponent=best[2], offset=best[3])
 
 
-def predict(fit, x):
+def predict(fit: Mapping[str, float], x: ArrayLike) -> FloatArray:
     return fit['offset'] + fit['amplitude'] * np.asarray(x, dtype=float) ** -fit['exponent']
 
 
-def ensemble_losses(logits, labels):
+def ensemble_losses(logits: Sequence[ArrayLike], labels: ArrayLike) -> FloatArray:
     """Mean chunk NLL over ALL subsets, one row per member count K.
 
     logits: list of (chunks, positions, vocabulary) arrays; labels: next tokens.
     Use small chunk slices of memory-mapped arrays to bound memory.
     """
     probabilities = []
+    label_array = np.asarray(labels, dtype=np.intp)
     for z in logits:
         z = np.asarray(z, dtype=np.float64)
         z = z - z.max(-1, keepdims=True)
@@ -44,13 +49,13 @@ def ensemble_losses(logits, labels):
         members = []
         for ids in itertools.combinations(range(len(logits)), k):
             p = np.mean([probabilities[i] for i in ids], axis=0)
-            correct = np.take_along_axis(p, labels[..., None], axis=-1)[..., 0]
+            correct = np.take_along_axis(p, label_array[..., None], axis=-1)[..., 0]
             members.append(-np.log(np.maximum(correct, 1e-30)).mean(-1))
         losses.append(np.mean(members, axis=0))
     return np.asarray(losses)
 
 
-def chunk_bootstrap(chunks, repeats=1000, seed=42):
+def chunk_bootstrap(chunks: ArrayLike, repeats: int = 1000, seed: int = 42) -> FloatArray:
     """Resample columns together across K/methods; seed uncertainty is separate."""
     a = np.asarray(chunks)
     indices = np.random.default_rng(seed).integers(0, a.shape[-1], (repeats, a.shape[-1]))

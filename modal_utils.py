@@ -15,7 +15,7 @@ DEFAULT_SHARED_DATA_VOLUME_NAME = "hard-dl-dclm-v1"
 DEFAULT_WANDB_SECRET_NAME = "dl-alchemy-wandb"
 
 
-def _configured_modal_environment():
+def _configured_modal_environment() -> str:
     environment_name = (
         config_str(
             "CONFIG_MODAL_ENVIRONMENT",
@@ -166,17 +166,17 @@ def build_image(*, include_tests: bool = False) -> modal.Image:
     return image
 
 
-USER_VOLUME_MOUNTS: dict[str | PurePosixPath, object] = {
+USER_VOLUME_MOUNTS: dict[str | PurePosixPath, modal.Volume | modal.CloudBucketMount] = {
     MODAL_DATA_DIR: user_volume,
 }
-VOLUME_MOUNTS: dict[str | PurePosixPath, object] = {
+VOLUME_MOUNTS: dict[str | PurePosixPath, modal.Volume | modal.CloudBucketMount] = {
     MODAL_DATA_DIR: user_volume,
     MODAL_SHARED_DATA_DIR: shared_data_volume.read_only(),
 }
 
 
 def _secret_names(*, include_wandb: bool) -> tuple[str, ...]:
-    secret_names = []
+    secret_names: list[str] = []
     if include_wandb and WANDB_SECRET_NAME.strip():
         secret_names.append(WANDB_SECRET_NAME.strip())
     secret_names.extend(

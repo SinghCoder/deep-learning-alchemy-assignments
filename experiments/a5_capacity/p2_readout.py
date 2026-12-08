@@ -1,13 +1,19 @@
 """Problem 2: readout interventions and the SpamLang toy task."""
 import math
+from pathlib import Path
+from typing import cast
+from typing_extensions import Unpack
 import torch
 from torch import nn
 from torch.nn import functional as F
 from modeling import AutoregressiveLM
+from model_config import LMConfig
+from ._types import ModelOptions
+from train import TrainConfig
 
 
 class Readout(nn.Module):
-    def __init__(self, width, vocab, rank, method='softmax'):
+    def __init__(self, width: int, vocab: int, rank: int, method: str = 'softmax') -> None:
         super().__init__()
         self.method = method
         count = 4 if method == 'mos' else 1
@@ -15,37 +21,41 @@ class Readout(nn.Module):
         self.up = nn.ModuleList([nn.Linear(rank, vocab, bias=False) for _ in range(count)])
         self.gate = nn.Linear(width, count, bias=False) if count > 1 else None
 
-    def reset_parameters(self):
+    def reset_parameters(self) -> None:
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 std = m.in_features**-.5
                 nn.init.trunc_normal_(m.weight, std=std, a=-3*std, b=3*std)
 
-    def forward(self, h):
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
         z = [up(down(h)).float() for down, up in zip(self.down, self.up)]
         if self.method == 'mos':
+            assert self.gate is not None
             return torch.logsumexp(torch.stack([x.log_softmax(-1) for x in z], -2)
                                    + self.gate(h).float().log_softmax(-1)[..., None], -2)
         return z[0] + F.logsigmoid(z[0]) if self.method == 'sigsoftmax' else z[0]
 
 
 class HeadLM(AutoregressiveLM):
-    def __init__(self, config, *, rank=None, method='softmax', **kwargs):
+    def __init__(self, config: LMConfig, *, rank: int | None = None, method: str = 'softmax',
+                 **kwargs: Unpack[ModelOptions]) -> None:
         super().__init__(config, **kwargs)
         self.method = method
         if rank is not None or method == 'mos':
-            self.lm_head = Readout(config.hidden_size, config.vocab_size,
-                                   rank or config.hidden_size, method)
+            setattr(self, 'lm_head', Readout(config.hidden_size, config.vocab_size,
+                                             rank or config.hidden_size, method))
 
-    def get_output_embeddings(self):
-        return self.lm_head.up[0] if isinstance(self.lm_head, Readout) else self.lm_head
+    def get_output_embeddings(self) -> nn.Linear:
+        return cast(nn.Linear, self.lm_head.up[0]) if isinstance(self.lm_head, Readout) else self.lm_head
 
-    def post_initialize(self):
+    def post_initialize(self) -> None:
         if isinstance(self.lm_head, Readout):
             self.lm_head.reset_parameters()
 
-    def forward(self, input_ids=None, **kwargs):
-        z = super().forward(input_ids, **kwargs)
+    def forward(self, input_ids: torch.Tensor | None = None,
+                attention_mask: torch.Tensor | None = None,
+                position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        z = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids)
         if self.method == 'sigsoftmax' and not isinstance(self.lm_head, Readout):
             z = z.float() + F.logsigmoid(z.float())
         return z
@@ -53,7 +63,8 @@ class HeadLM(AutoregressiveLM):
 
 class CPLM(HeadLM):
     """Causal prefix pointer with a learned copy gate and LM-return sink."""
-    def __init__(self, config, *, rank=None, **kwargs):
+    def __init__(self, config: LMConfig, *, rank: int | None = None,
+                 **kwargs: Unpack[ModelOptions]) -> None:
         super().__init__(config, rank=rank, **kwargs)
         d = config.hidden_size
         self.copy_q = nn.Linear(d, d, bias=False)
@@ -62,7 +73,11 @@ class CPLM(HeadLM):
         self.sink_key = nn.Parameter(torch.empty(d))
         nn.init.normal_(self.sink_key, std=d**-.5)
 
-    def forward(self, input_ids=None, attention_mask=None, position_ids=None):
+    def forward(self, input_ids: torch.Tensor | None = None,
+                attention_mask: torch.Tensor | None = None,
+                position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if input_ids is None:
+            raise ValueError('input_ids must be provided.')
         h = self.model(input_ids, attention_mask=attention_mask, position_ids=position_ids)
         logits = self.lm_head(h).float()
         q, k = self.copy_q(h), self.copy_k(h)
@@ -87,7 +102,8 @@ class CPLM(HeadLM):
         return result
 
 
-def training_config(vocab=4096, width=64, lr=.001, root='cache/a5_capacity/spam'):
+def training_config(vocab: int = 4096, width: int = 64, lr: float = .001,
+                   root: str | Path = 'cache/a5_capacity/spam') -> TrainConfig:
     import json
     from dataclasses import replace
     from pathlib import Path

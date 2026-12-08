@@ -27,7 +27,7 @@ BASE = TrainConfig(lr_schedule="wsd0.0", wandb_tags=(EXPERIMENT_KEY,))
 
 
 
-def prefix_for(base):
+def prefix_for(base: TrainConfig) -> TrainConfig:
     """The shared prefix run, keeping model and optimizer state at every x > 0."""
     return replace(
         base,
@@ -39,20 +39,25 @@ def prefix_for(base):
 PREFIX = prefix_for(BASE)
 
 
-def branch(x, order_seed, base=BASE):
+def branch(x: int, order_seed: int, base: TrainConfig = BASE) -> TrainConfig:
     """One branch: x shared updates, then max(BRANCH_STEPS) updates in its own data order.
 
     x = 0 starts from the same initialization (same model_seed) without a fork.
     """
-    fork = {}
     if x > 0:
-        fork = dict(fork_from_run=training_run_name(prefix_for(base)), fork_from_step=x)
+        return replace(
+            base,
+            batch_order_seed=order_seed,
+            stop_at_step=x + max(BRANCH_STEPS),
+            keep_checkpoint_steps=tuple(x + y for y in BRANCH_STEPS),
+            fork_from_run=training_run_name(prefix_for(base)),
+            fork_from_step=x,
+        )
     return replace(
         base,
         batch_order_seed=order_seed,
         stop_at_step=x + max(BRANCH_STEPS),
         keep_checkpoint_steps=tuple(x + y for y in BRANCH_STEPS),
-        **fork,
     )
 
 
@@ -61,7 +66,7 @@ BRANCHES = {
 }
 
 
-def pairs():
+def pairs() -> list[tuple[tuple[str, int], tuple[str, int]]]:
     """((run_a, step), (run_b, step)) for every (x, y) cell."""
     cells = []
     for x, (a, b) in BRANCHES.items():
@@ -70,7 +75,7 @@ def pairs():
     return cells
 
 
-def check_prefix_checkpoints(prefix=PREFIX):
+def check_prefix_checkpoints(prefix: TrainConfig = PREFIX) -> None:
     """Fail before launching if the prefix's kept checkpoints are not on the volume yet."""
     from pathlib import PurePosixPath
 
@@ -98,7 +103,7 @@ def check_prefix_checkpoints(prefix=PREFIX):
 # B(x, y) from RESULTS_PATH.
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("prefix", "branches", "measure"))
     args = parser.parse_args()

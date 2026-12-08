@@ -30,7 +30,7 @@ for depth in range(4, 10):
 # parts (b) and (c). The generated run name will encode the config changes.
 
 
-def main():
+def main() -> None:
     launch_training_jobs(RUNS)
 
 

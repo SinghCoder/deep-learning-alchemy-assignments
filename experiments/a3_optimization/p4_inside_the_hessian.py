@@ -19,9 +19,11 @@ Add --local to run measurement stages on this machine's GPU instead. Read result
 """
 
 import argparse
+from typing import TypedDict
 
 from experiments.a3_optimization.hessian_checkpoints import FINAL_STEP, STEPS
 from experiments.a3_optimization.hessian_jobs import EXPERIMENT_KEY, fetch, launch
+from experiments.a3_optimization.hessian_types import ContinuationOptions, HessianJob
 from train import TrainConfig, training_run_name
 
 
@@ -30,7 +32,7 @@ from train import TrainConfig, training_run_name
 CHECKPOINTS = STEPS  # 0, 3, 15, ..., 9375
 DENSITY_AT = (0, 153, 1526, 9375)  # initialization, 10M, 100M, 614M tokens
 
-LOOK_JOBS = [
+LOOK_JOBS: list[HessianJob] = [
     {"name": f"a-adamw-{step}",
      "measure": {"run": "adamw", "step": step,
                  "extremes": True,  # lambda_max, lambda_min, top-5 eigenvectors by family
@@ -43,20 +45,27 @@ LOOK_JOBS = [
 # Part (b): hand rescaling of the shipped final checkpoint (no training). `scale`
 # multiplies named parameters by constants before measuring; `tensors` reports the top
 # eigenvalue of each named tensor's own block, with its RMS and gradient norm.
-FINAL = {"extremes": True, "families": True}
+class FinalOptions(TypedDict):
+    """Measurement switches shared by the final-checkpoint jobs."""
 
-RESCALE_JOBS = [
+    extremes: bool  # Whether to compute top and bottom eigenpairs.
+    families: bool  # Whether to measure family-wise curvature.
+
+
+FINAL: FinalOptions = {"extremes": True, "families": True}
+
+RESCALE_JOBS: list[HessianJob] = [
     {"name": "b-rescale-reference",
      "measure": {"run": "adamw", "step": FINAL_STEP, **FINAL, "tensors": []}},
 ]
 
 # Part (b): training changes. A run takes about 11 minutes on an H200 (a little more on
 # an H100); measuring its final checkpoint about 12.
-RUNS = [
+RUNS: list[TrainConfig] = [
     # TrainConfig(<setting>=<value>, wandb_tags=(EXPERIMENT_KEY,)),
 ]
 
-FINAL_JOBS = [
+FINAL_JOBS: list[HessianJob] = [
     {"name": f"b-final-{training_run_name(config)}",
      "measure": {"run": training_run_name(config), "step": FINAL_STEP, **FINAL}}
     for config in RUNS
@@ -65,10 +74,12 @@ FINAL_JOBS = [
 # Part (c): continue the shipped SGDM run from 100M tokens with the full update, the
 # update projected onto the top-k eigenvectors, and the update with them removed. An arm
 # costs 25-60 H100-minutes, mostly in its 12 basis refreshes.
-START = {"run": "sgdm", "step": 1526, "k": 10, "steps": 300, "refresh": 25,
-         "reset_momentum": True}
+START: ContinuationOptions = {
+    "run": "sgdm", "step": 1526, "k": 10, "steps": 300, "refresh": 25,
+    "reset_momentum": True,
+}
 
-SUBSPACE_JOBS = [
+SUBSPACE_JOBS: list[HessianJob] = [
     {"name": f"c-{arm}", "continue": {**START, "transform": arm}}
     for arm in ("full", "top", "removed")
 ]
@@ -86,10 +97,15 @@ SUBSPACE_JOBS = [
 # Options: k, refresh, steps, lr_scale (multiplies the run's schedule), reset_momentum,
 # and the starting step (any of STEPS; the run has optimizer state at each).
 
-STAGES = {"a": LOOK_JOBS, "b-rescale": RESCALE_JOBS, "b-measure": FINAL_JOBS, "c": SUBSPACE_JOBS}
+STAGES: dict[str, list[HessianJob]] = {
+    "a": LOOK_JOBS,
+    "b-rescale": RESCALE_JOBS,
+    "b-measure": FINAL_JOBS,
+    "c": SUBSPACE_JOBS,
+}
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("stage", choices=(*STAGES, "b-train", "fetch"))

@@ -10,7 +10,7 @@ RUNS = [
 # TODO: Design individual sweeps, paired sweeps, and scheduler comparisons.
 
 
-def main():
+def main() -> None:
     launch_training_jobs(RUNS)
 
 

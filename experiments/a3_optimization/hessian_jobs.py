@@ -17,9 +17,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path, PurePosixPath
+from typing import cast
 
 import modal
 from modal.exception import NotFoundError
+from experiments.a3_optimization.hessian_types import (
+    ContinueJob,
+    ContinuationOptions,
+    ContinuationRecord,
+    HessianJob,
+    MeasureJob,
+    MeasureResult,
+)
 
 from modal_utils import (
     MODAL_DATA_DIR,
@@ -35,11 +44,13 @@ RESULTS_DIR = Path(__file__).resolve().parent / "results" / EXPERIMENT_KEY
 VOLUME_RESULTS = f"results/{EXPERIMENT_KEY}"  # relative to the root of your Modal volume
 
 
-def _filename(job):
-    return job["name"] + (".json" if "measure" in job else ".jsonl")
+def _filename(job: HessianJob) -> str:
+    if "measure" in job:
+        return job["name"] + ".json"
+    return job["name"] + ".jsonl"
 
 
-def run_job(job, results_dir):
+def run_job(job: HessianJob, results_dir: str | Path | PurePosixPath) -> str:
     """Execute one job and write its result into results_dir (atomically)."""
     results_dir = Path(results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -49,31 +60,34 @@ def run_job(job, results_dir):
     tmp = path.with_name(path.name + ".partial")
     tmp.unlink(missing_ok=True)
     if "measure" in job:
+        measure_job = cast(MeasureJob, job)
         from experiments.a3_optimization.hessian_measure import measure_checkpoint
 
-        tmp.write_text(json.dumps(measure_checkpoint(**job["measure"])))
-    elif "continue" in job:
+        tmp.write_text(json.dumps(measure_checkpoint(**measure_job["measure"])))
+    else:
+        continue_job = job
         from experiments.a3_optimization.hessian_measure import continue_projected
 
-        continue_projected(**job["continue"], log=tmp)
-    else:
-        raise ValueError(f"Job {job['name']!r} needs a 'measure' or 'continue' entry.")
+        options: ContinuationOptions = {**continue_job["continue"], "log": tmp}
+        continue_projected(**options)
     tmp.rename(path)
     return str(path)
 
 
-def _check(jobs):
+def _check(jobs: list[HessianJob]) -> None:
     names = [j["name"] for j in jobs]
     if len(set(names)) != len(names):
         raise ValueError("Job names must be unique.")
     for j in jobs:
-        spec = j.get("continue")
-        if spec and not isinstance(spec.get("transform", "full"), str):
+        if "continue" not in j:
+            continue
+        spec = cast(ContinueJob, j)["continue"]
+        if not isinstance(spec.get("transform", "full"), str):
             raise ValueError("On Modal, pass a transform by name (see hessian_measure.ARMS); "
                              "add your own transform to ARMS to run it remotely.")
 
 
-def _volume_results():
+def _volume_results() -> set[str]:
     try:
         return {PurePosixPath(e.path).name for e in user_volume.listdir(VOLUME_RESULTS)}
     except NotFoundError:  # nothing has finished yet
@@ -84,14 +98,16 @@ app = modal.App("dl-alchemy-a3-hessian")
 
 
 @app.function(image=build_image(), volumes=VOLUME_MOUNTS, gpu="H100", timeout=6 * 60 * 60)
-def _run_job_remote(job):
+def _run_job_remote(job: HessianJob) -> str:
     try:
         return run_job(job, MODAL_DATA_DIR / VOLUME_RESULTS)
     finally:
         user_volume.commit()
 
 
-def launch(jobs, local=False, max_parallel=8):
+def launch(
+    jobs: list[HessianJob], local: bool = False, max_parallel: int = 8
+) -> list[str]:
     """Run jobs on Modal (detached, at most max_parallel at once) or here."""
     _check(jobs)
     if local:
@@ -112,7 +128,7 @@ def launch(jobs, local=False, max_parallel=8):
     return [c.object_id for c in calls]
 
 
-def fetch(names=None):
+def fetch(names: set[str] | list[str] | None = None) -> list[str]:
     """Copy finished results from your Modal volume into RESULTS_DIR (all if names is None)."""
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     got = []
@@ -131,12 +147,15 @@ def fetch(names=None):
     return got
 
 
-def load_result(name):
+def load_result(name: str) -> MeasureResult | list[ContinuationRecord]:
     """A fetched result: a dict for measurements, a list of records for continuations."""
     path = RESULTS_DIR / f"{name}.json"
     if path.exists():
-        return json.loads(path.read_text())
+        return cast(MeasureResult, json.loads(path.read_text()))
     path = RESULTS_DIR / f"{name}.jsonl"
     if path.exists():
-        return [json.loads(line) for line in path.read_text().splitlines()]
+        return cast(
+            list[ContinuationRecord],
+            [json.loads(line) for line in path.read_text().splitlines()],
+        )
     raise FileNotFoundError(f"No result {name!r} in {RESULTS_DIR}; run fetch() once the job finishes.")

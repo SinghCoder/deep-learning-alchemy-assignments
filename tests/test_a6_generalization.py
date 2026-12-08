@@ -1,27 +1,32 @@
 """CPU checks for the new algorithms and release/checkpoint interface."""
+from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from typing import cast
 import numpy as np
 import torch
 from experiments.a6_generalization.common import Config
 from experiments.a6_generalization import models,optimizers,training
 from experiments.a6_generalization.analysis import ensemble_losses
+from experiments.a5_capacity.p3_moe import MoELM
 
 class GeneralizationTests(unittest.TestCase):
-    def setUp(self):torch.set_num_threads(2)
+    def setUp(self) -> None:
+        torch.set_num_threads(2)
 
-    def test_architecture_carryovers_and_attention_only_dropout(self):
+    def test_architecture_carryovers_and_attention_only_dropout(self) -> None:
         for kind in ('dense','moe','loop'):
             c=Config(architecture=kind,width=64,depth=8,context=16,attention_dropout=.15)
             m=models.build(c);ids=torch.randint(0,19,(2,16));loss=training.nll(m(ids),ids);loss.backward()
             self.assertTrue(torch.isfinite(loss))
             self.assertTrue(all(b.self_attn.dropout==.15 and b.dropout==0 for b in m.model.layers))
-            if hasattr(m,'finish_step'):m.finish_step()
+            if kind == 'moe':
+                cast(MoELM, m).finish_step()
 
-    def test_fine_tuning_freezes_and_transfer(self):
+    def test_fine_tuning_freezes_and_transfer(self) -> None:
         c=Config(width=64,depth=2,context=16)
         original=models.build(c)
         with tempfile.TemporaryDirectory() as tmp:
@@ -35,7 +40,7 @@ class GeneralizationTests(unittest.TestCase):
                 else:self.assertEqual(len(names),len(list(m.parameters())))
                 for n,p in m.named_parameters():torch.testing.assert_close(p,original.state_dict()[n])
 
-    def test_hyperball_preserves_linear_norms_and_updates_embedding(self):
+    def test_hyperball_preserves_linear_norms_and_updates_embedding(self) -> None:
         m=models.build(Config(width=64,depth=2,context=16))
         weights=[x.weight for x in m.modules() if isinstance(x,torch.nn.Linear)]
         radii=[p.norm().item() for p in weights];embedding=m.model.embed_tokens.weight.detach().clone()
@@ -44,7 +49,7 @@ class GeneralizationTests(unittest.TestCase):
         np.testing.assert_allclose([p.norm().item() for p in weights],radii,rtol=2e-6)
         self.assertFalse(torch.equal(embedding,m.model.embed_tokens.weight))
 
-    def test_sam_zero_radius_matches_adamw_with_microbatches(self):
+    def test_sam_zero_radius_matches_adamw_with_microbatches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);(root/'splits').mkdir()
             rng=np.random.default_rng(4)
@@ -56,7 +61,7 @@ class GeneralizationTests(unittest.TestCase):
             states=[torch.load(root/m/'model.pt',weights_only=False)['model'] for m in ('adamw','sam')]
             for n in states[0]:torch.testing.assert_close(states[0][n],states[1][n],rtol=1e-6,atol=1e-7)
 
-    def test_sharpness_probe_restores_weights_and_mode(self):
+    def test_sharpness_probe_restores_weights_and_mode(self) -> None:
         from experiments.a6_generalization.p3_optimization import directional_sharpness
         m=models.build(Config(width=64,depth=2,context=16)).train()
         saved={n:p.detach().clone() for n,p in m.named_parameters()}
@@ -65,13 +70,13 @@ class GeneralizationTests(unittest.TestCase):
         self.assertTrue(m.training)
         for n,p in m.named_parameters():torch.testing.assert_close(p,saved[n],rtol=0,atol=0)
 
-    def test_probability_ensembles_singleton_and_identical_members(self):
+    def test_probability_ensembles_singleton_and_identical_members(self) -> None:
         z=np.random.default_rng(42).normal(size=(2,4,19));labels=np.array([[1,2,3,4],[4,3,2,1]])
         losses=ensemble_losses([z,z,z],labels)
         np.testing.assert_allclose(losses[0],losses[-1],rtol=1e-12)
         self.assertEqual(losses.shape,(3,2))
 
-    def test_ensemble_averages_probabilities_not_logits(self):
+    def test_ensemble_averages_probabilities_not_logits(self) -> None:
         logits=[np.array([[[8.,0.]]]),np.array([[[0.,2.]]])]
         actual=ensemble_losses(logits,np.array([[0]]))[1,0]
         probability=(1/(1+np.exp(-8))+1/(1+np.exp(2)))/2

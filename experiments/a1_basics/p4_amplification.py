@@ -8,7 +8,7 @@ RUNS = [
 ]
 
 
-def main():
+def main() -> None:
     launch_training_jobs(RUNS)
 
 

@@ -1,8 +1,15 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from train import TrainConfig
+
 EXPERIMENT_KEY = "lr-tuning-v1"
 LEARNING_RATES = (1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2)
 
 
-def build_runs():
+def build_runs() -> list[TrainConfig]:
     from train import TrainConfig
 
     return [

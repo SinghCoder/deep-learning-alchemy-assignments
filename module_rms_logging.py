@@ -10,17 +10,30 @@ Enable with MetricLogger(AFTER_BACKWARD, log_module_rms) in
 TrainConfig.metric_loggers (requires wandb_online=True).
 """
 
+from collections.abc import Iterable
+
 import torch
+
+from metric_logging import LoggerContext
 
 
 class ModuleRMSLogger:
-    def __init__(self, every=100):
-        self.every = every
-        self.handles = []
-        self.samples = {}
-        self.capture = False
+    """Collect activation, parameter, and gradient RMS samples.
 
-    def setup(self, ctx):
+    Attributes:
+        every: Interval in optimizer steps between emissions.
+        handles: Forward hooks installed on model modules.
+        samples: Per-metric squared sums paired with element counts.
+        capture: Whether hooks should record the current forward pass.
+    """
+
+    def __init__(self, every: int = 100) -> None:
+        self.every = every
+        self.handles: list[torch.utils.hooks.RemovableHandle] = []
+        self.samples: dict[str, list[tuple[torch.Tensor, int]]] = {}
+        self.capture: bool = False
+
+    def setup(self, ctx: LoggerContext) -> None:
         self.close()
         self.capture = ctx.step % self.every == 0
         for name, module in ctx.model.named_modules():
@@ -28,7 +41,13 @@ class ModuleRMSLogger:
             if is_leaf and next(module.parameters(recurse=False), None) is None:
                 continue  # e.g. rotary embeddings
 
-            def hook(module, inputs, output, name=name or "root", is_leaf=is_leaf):
+            def hook(
+                module: torch.nn.Module,
+                inputs: tuple[object, ...],
+                output: object,
+                name: str = name or "root",
+                is_leaf: bool = is_leaf,
+            ) -> None:
                 if self.capture and module.training:
                     outputs = output if isinstance(output, (tuple, list)) else (output,)
                     samples = self.record(f"rms/{name}/activation", outputs)
@@ -37,7 +56,9 @@ class ModuleRMSLogger:
 
             self.handles.append(module.register_forward_hook(hook))
 
-    def record(self, key, tensors):
+    def record(
+        self, key: str, tensors: Iterable[object]
+    ) -> list[tuple[torch.Tensor, int]]:
         samples = [
             (tensor.detach().float().square().sum(), tensor.numel())
             for tensor in tensors
@@ -47,7 +68,7 @@ class ModuleRMSLogger:
             self.samples.setdefault(key, []).extend(samples)
         return samples
 
-    def __call__(self, ctx):
+    def __call__(self, ctx: LoggerContext) -> dict[str, torch.Tensor]:
         # Arm hooks for the next optimizer step, including all its microbatches.
         self.capture = (ctx.step + 1) % self.every == 0
         if ctx.step % self.every:
@@ -62,14 +83,17 @@ class ModuleRMSLogger:
         params = list(ctx.model.parameters())
         self.record("rms/global/parameter", params)
         self.record("rms/global/gradient", [p.grad for p in params])
-        stats = {
-            key: (sum(s for s, n in samples) / sum(n for s, n in samples)).sqrt()
+        stats: dict[str, torch.Tensor] = {
+            key: torch.stack([sample for sample, _ in samples]).sum() / sum(
+                count for _, count in samples
+            )
             for key, samples in self.samples.items()
         }
+        stats = {key: value.sqrt() for key, value in stats.items()}
         self.samples.clear()
         return stats
 
-    def close(self):
+    def close(self) -> None:
         for handle in self.handles:
             handle.remove()
         self.handles.clear()
@@ -78,4 +102,5 @@ class ModuleRMSLogger:
 
 
 log_module_rms = ModuleRMSLogger(every=100)
-log_module_rms.__name__ = log_module_rms.__qualname__ = "log_module_rms"
+setattr(log_module_rms, "__name__", "log_module_rms")
+setattr(log_module_rms, "__qualname__", "log_module_rms")

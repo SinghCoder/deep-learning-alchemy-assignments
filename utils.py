@@ -1,10 +1,13 @@
 import inspect
 import os
 import random
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Protocol, overload
+from numpy.typing import NDArray
 
 import numpy as np
 import torch
@@ -32,11 +35,15 @@ CONFIG_MODAL_APP_NAME = "dl_alchemy"
 CONFIG_MODAL_VOLUME_NAME = None
 
 
-def _present(value):
+def _present(value: object) -> bool:
     return value is not None and value != ""
 
 
-def config_value(name, *env_names, default=None):
+def config_value(
+    name: str,
+    *env_names: str,
+    default: str | None = None,
+) -> object:
     for env_name in env_names:
         value = os.environ.get(env_name)
         if _present(value):
@@ -47,7 +54,23 @@ def config_value(name, *env_names, default=None):
     return default
 
 
-def config_str(name, *env_names, default=None):
+@overload
+def config_str(name: str, *env_names: str, default: str) -> str: ...
+
+
+@overload
+def config_str(
+    name: str,
+    *env_names: str,
+    default: None = None,
+) -> str | None: ...
+
+
+def config_str(
+    name: str,
+    *env_names: str,
+    default: str | None = None,
+) -> str | None:
     value = config_value(name, *env_names, default=default)
     return None if value is None else str(value)
 
@@ -71,15 +94,15 @@ class UserConfig:
     slurm_exclude: str = ""
 
 
-def get_user():
+def get_user() -> str:
     return os.environ.get("USER") or os.environ.get("USERNAME") or "unknown"
 
 
-def running_on_modal():
+def running_on_modal() -> bool:
     return os.environ.get("MODAL_IS_REMOTE") == "1"
 
 
-def modal_user_config():
+def modal_user_config() -> UserConfig:
     data_dir = config_str(
         "MODAL_DATA_DIR",
         "DL_ALCHEMY_MODAL_DATA_DIR",
@@ -116,7 +139,7 @@ def modal_user_config():
     )
 
 
-def default_local_user_config(user):
+def default_local_user_config(user: str) -> UserConfig:
     repo_dir = str(REPO_ROOT)
     scratch_root = config_str(
         "CONFIG_SCRATCH_ROOT",
@@ -161,7 +184,7 @@ def default_local_user_config(user):
     )
 
 
-def get_user_config(user=None):
+def get_user_config(user: str | None = None) -> UserConfig:
     if user is None and running_on_modal():
         return modal_user_config()
     user = user or get_user()
@@ -227,16 +250,34 @@ UV_PROJECT_ENVIRONMENT = USER_CONFIG.uv_project_environment
 UV_CACHE_DIR = USER_CONFIG.uv_cache_dir
 
 
+class TokenDataset(Protocol):
+    """Dataset slice interface consumed by lazy token batching."""
+
+    def __len__(self) -> int:
+        """Return the number of examples."""
+        ...
+
+    def __getitem__(
+        self,
+        index: slice,
+        /,
+    ) -> Mapping[str, Sequence[int] | NDArray[np.integer[Any]]]:
+        """Return a sliced batch of token columns."""
+        ...
+
+
 class LazyBatches:
-    def __init__(self, dataset, batch_size):
+    """Expose a token dataset as lazily materialized fixed-size batches."""
+
+    def __init__(self, dataset: TokenDataset, batch_size: int) -> None:
         self.dataset = dataset
         self.batch_size = batch_size
         self.num_batches = (len(dataset) + batch_size - 1) // batch_size
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.num_batches
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int) -> torch.Tensor:
         if idx < 0:
             idx += self.num_batches
         if idx < 0 or idx >= self.num_batches:
@@ -245,19 +286,19 @@ class LazyBatches:
         batch_input_ids = self.dataset[start : start + self.batch_size]["input_ids"]
         return torch.as_tensor(batch_input_ids, dtype=torch.long)
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[torch.Tensor]:
         for idx in range(self.num_batches):
             yield self[idx]
 
 
-def create_batches(dataset, batch_size):
+def create_batches(dataset: TokenDataset, batch_size: int) -> LazyBatches:
     return LazyBatches(dataset, batch_size)
 
 
-def format_token_count(token_count):
+def format_token_count(token_count: int) -> str:
     token_count = int(token_count)
 
-    def format_scaled(value, suffix):
+    def format_scaled(value: float, suffix: str) -> str:
         if value >= 100:
             text = f"{value:.0f}"
         elif value >= 10:
@@ -277,23 +318,26 @@ def format_token_count(token_count):
     return str(token_count)
 
 
-def parameter_count(model):
+def parameter_count(model: torch.nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
-def device_type(device):
+def device_type(device: str | torch.device | None) -> str:
     if device is None:
         return "cuda"
     return torch.device(device).type
 
 
-def autocast_context(precision="mp", device=None):
+def autocast_context(
+    precision: str = "mp",
+    device: str | torch.device | None = None,
+) -> AbstractContextManager[None]:
     if precision == "mp" and device_type(device) == "cuda":
         return torch.autocast("cuda", dtype=torch.bfloat16)
     return nullcontext()
 
 
-def precision_config(precision):
+def precision_config(precision: str) -> dict[str, str | bool]:
     validate_precision(precision)
     return {
         "precision": precision,
@@ -305,7 +349,7 @@ def precision_config(precision):
     }
 
 
-def configure_deterministic_training(enabled):
+def configure_deterministic_training(enabled: bool) -> None:
     if not enabled:
         return
 
@@ -317,7 +361,7 @@ def configure_deterministic_training(enabled):
     torch.use_deterministic_algorithms(True)
 
 
-def seed_everything(seed):
+def seed_everything(seed: int | None) -> None:
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
@@ -325,7 +369,7 @@ def seed_everything(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def extract_import_statement():
+def extract_import_statement() -> str:
     caller_frame = inspect.stack()[2]
     caller_file = caller_frame.filename
     path = os.path.relpath(caller_file, os.getcwd())

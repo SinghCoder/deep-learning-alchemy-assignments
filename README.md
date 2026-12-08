@@ -15,6 +15,18 @@ read [README_MODAL_OWN_WORKSPACE.md](README_MODAL_OWN_WORKSPACE.md).
 
 Course handouts are distributed separately.
 
+## Local checks
+
+Install development dependencies and type-check every Python file, including tests:
+
+```bash
+uv sync --group dev
+uv run mypy
+uv run python -m unittest discover -s tests
+```
+
+Mypy requires complete function annotations and explicit generic type arguments.
+
 The default-run and LR-tuning examples below cover setup and the experiment
 workflow. Assignment starters and measurement tools are in
 [experiments/a3_optimization](experiments/a3_optimization/README.md) and

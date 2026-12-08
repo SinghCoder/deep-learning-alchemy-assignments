@@ -2,11 +2,24 @@
 
     uv run python -m experiments.a4_stability.p3_attention_residuals
 """
+from collections.abc import Iterator
+from typing import Protocol, cast
 import torch
-from torch import nn
+from torch import Tensor, nn
+import torch
+from typing_extensions import Unpack
 from modeling import LlamaRMSNorm
+from model_config import LMConfig
+from .common import LayerContext
 from .p1_transformer_depth import Transformer, NoResidual
 from .p2_rnn_depth import ModernRNN
+
+
+class DepthHost(Protocol):
+    """Model operations supplied by the concrete class later in the MRO."""
+
+    def branches(self) -> list[nn.Module]: ...
+    def parameters(self, recurse: bool = True) -> Iterator[nn.Parameter]: ...
 
 
 class DepthEMA:
@@ -14,8 +27,8 @@ class DepthEMA:
     residual_type = NoResidual  # branch(x) now returns the raw F(N(x)).
     beta = .5
 
-    def run_depth(self, x, **context):
-        for branch in self.branches():
+    def run_depth(self, x: Tensor, **context: Unpack[LayerContext]) -> Tensor:
+        for branch in cast(DepthHost, self).branches():
             x = self.beta*x + branch(x, **context)
         return x
 
@@ -27,9 +40,9 @@ class DepthHalf:
     """
     residual_type = NoResidual
 
-    def run_depth(self, x, **context):
+    def run_depth(self, x: Tensor, **context: Unpack[LayerContext]) -> Tensor:
         previous = None
-        for branch in self.branches():
+        for branch in cast(DepthHost, self).branches():
             residual = x if previous is None else .5*(x+previous)
             previous, x = x, residual + branch(x, **context)
         return x
@@ -37,13 +50,13 @@ class DepthHalf:
 
 class AttentionMix(nn.Module):
     """Score normalized keys, but mix the original, unnormalized values."""
-    def __init__(self, width):
+    def __init__(self, width: int) -> None:
         super().__init__()
         self.query = nn.Parameter(torch.zeros(width))
         self.key_norm = LlamaRMSNorm(width, eps=1e-6)
         self.softmax = nn.Softmax(dim=0)
 
-    def forward(self, sources):
+    def forward(self, sources: list[Tensor]) -> Tensor:
         values = torch.stack(sources)
         scores = (self.key_norm(values.float()) * self.query).sum(-1)
         weights = self.softmax(scores)
@@ -51,10 +64,10 @@ class AttentionMix(nn.Module):
 
 
 class UniformMix(nn.Module):
-    def __init__(self, width):
+    def __init__(self, width: int) -> None:
         super().__init__()
 
-    def forward(self, sources):
+    def forward(self, sources: list[Tensor]) -> Tensor:
         return torch.stack(sources).mean(0)
 
 
@@ -65,24 +78,28 @@ class AttentionDepth:
     The final read routes once more before the model's usual output norm/head.
     """
     residual_type = NoResidual
-    mix_type, block_size = AttentionMix, 1
+    mix_type: type[nn.Module] = AttentionMix
+    block_size: int = 1
 
-    def __init__(self, config, **kwargs):
-        super().__init__(config, **kwargs)
+    def __init__(self, config: LMConfig, dtype: torch.dtype = torch.float32,
+                 qk_norm: bool = True, tie_word_embeddings: bool = False,
+                 dropout: float = 0.0) -> None:
+        super().__init__(config, dtype, qk_norm, tie_word_embeddings, dropout)  # type: ignore[call-arg]  # Mixin delegates through the concrete model in the MRO.
+        host = cast(DepthHost, self)
         self.routers = nn.ModuleList(self.mix_type(config.hidden_size)
-                                     for _ in range(len(self.branches())+1))
-        self.routers.to(dtype=next(self.parameters()).dtype)
+                                     for _ in range(len(host.branches())+1))
+        self.routers.to(dtype=next(host.parameters()).dtype)
 
-    def initialize_parameters(self):
-        super().initialize_parameters()
+    def initialize_parameters(self) -> None:
+        super().initialize_parameters()  # type: ignore[misc]  # Mixin delegates through concrete model MRO.
         for router in self.routers:
             if isinstance(router, AttentionMix):
                 nn.init.zeros_(router.query)
                 nn.init.ones_(router.key_norm.weight)
 
-    def run_depth(self, x, **context):
+    def run_depth(self, x: Tensor, **context: Unpack[LayerContext]) -> Tensor:
         sources, partial = [x], None
-        for j, branch in enumerate(self.branches()):
+        for j, branch in enumerate(cast(DepthHost, self).branches()):
             available = sources + ([] if partial is None else [partial])
             update = branch(self.routers[j](available), **context)
             partial = update if partial is None else partial + update
@@ -93,7 +110,7 @@ class AttentionDepth:
 
 
 class UniformDepth(AttentionDepth):
-    mix_type = UniformMix
+    mix_type: type[nn.Module] = UniformMix
 
 
 class HalfTransformer(DepthHalf, Transformer):
@@ -154,7 +171,7 @@ class Block4RNN(AttentionRNN):
 
 # TODO: subclass DepthEMA, DepthHalf, or AttentionDepth to try your own depth scheme.
 # Add the resulting model class to MODELS, with a new name for its checkpoints.
-MODELS = dict(transformer_baseline=Transformer, rnn_baseline=ModernRNN,
+MODELS: dict[str, type[nn.Module]] = dict(transformer_baseline=Transformer, rnn_baseline=ModernRNN,
               transformer_half=HalfTransformer, transformer_ema01=EMA01Transformer,
               transformer_ema09=EMA09Transformer, transformer_uniform=UniformTransformer,
               transformer_attention=AttentionTransformer, transformer_block2=Block2Transformer,

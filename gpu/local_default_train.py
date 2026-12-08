@@ -10,7 +10,7 @@ CONFIG = TrainConfig(
 )
 
 
-def main():
+def main() -> None:
     if not torch.cuda.is_available():
         raise RuntimeError(
             "No CUDA GPU detected. Local GPU training requires an NVIDIA GPU with "

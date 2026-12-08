@@ -1,4 +1,5 @@
 """Synthetic CPU checks: equations, gradients, probes, and native checkpoints."""
+from __future__ import annotations
 import copy
 from dataclasses import replace
 import io
@@ -9,9 +10,12 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from typing import cast
+from collections.abc import Callable
 from unittest.mock import Mock, patch
 
 import numpy as np
+from numpy.typing import NDArray
 import torch
 from torch.nn import functional as F
 
@@ -24,7 +28,7 @@ from experiments.a4_stability import p1_transformer_depth as p1
 from experiments.a4_stability import p2_rnn_depth as p2
 from experiments.a4_stability import p3_attention_residuals as p3
 from experiments.a4_stability import p4_recurrent_updates as p4
-from experiments.a4_stability.common import training_config
+from experiments.a4_stability.common import A4Model, LayerContext, training_config
 from experiments.a4_stability import sweeps
 from train import TrainConfig, checked_train_config
 
@@ -32,22 +36,22 @@ from train import TrainConfig, checked_train_config
 TINY = LMConfig('tiny', 32, 8, 16, 32, 2, 2, 2, head_dim=8)
 
 
-def config(cls, **kwargs):
-    return training_config(cls, problem=1, model_config=TINY, precision='fp32',
-                           torch_compile_mode=None, **kwargs)
+def config(cls: type[torch.nn.Module], model_config: LMConfig = TINY) -> TrainConfig:
+    return training_config(cast(type[A4Model], cls), problem=1, model_config=model_config, precision='fp32',
+                           torch_compile_mode=None)
 
 
-def build(cls):
+def build(cls: type[torch.nn.Module]) -> p1.Transformer | p2.PlainRNN:
     with redirect_stdout(io.StringIO()):
-        return build_model(config(cls), device='cpu')
+        return cast(p1.Transformer | p2.PlainRNN, build_model(config(cls), device='cpu'))
 
 
 class AlgorithmTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls: type[AlgorithmTests]) -> None:
         torch.set_num_threads(1)
 
-    def test_all_models_are_causal_differentiable_and_reloadable(self):
+    def test_all_models_are_causal_differentiable_and_reloadable(self) -> None:
         classes = dict.fromkeys(c for p in (p1, p2, p3, p4) for c in p.MODELS.values())
         tokens = torch.arange(16).reshape(2, 8)
         changed = tokens.clone()
@@ -68,14 +72,14 @@ class AlgorithmTests(unittest.TestCase):
                     self.assertIs(type(restored), cls)
                     torch.testing.assert_close(restored(tokens), logits, rtol=0, atol=0)
 
-    def test_transformer_baseline_matches_native(self):
+    def test_transformer_baseline_matches_native(self) -> None:
         cfg = config(p1.Transformer)
         with redirect_stdout(io.StringIO()):
             native = build_model(replace(cfg, model_builder=None), device='cpu')
         tokens = torch.arange(16).reshape(2, 8)
         torch.testing.assert_close(build(p1.Transformer)(tokens), native(tokens), rtol=0, atol=0)
 
-    def test_sweep_has_five_unique_rates_per_variant_and_native_recipe(self):
+    def test_sweep_has_five_unique_rates_per_variant_and_native_recipe(self) -> None:
         configs = sweeps.grid()
         self.assertEqual(len(sweeps.PROVIDED_VARIANTS), 21)
         self.assertEqual(len(configs), 105)
@@ -102,8 +106,8 @@ class AlgorithmTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 training_run_name(TrainConfig(run_name=invalid))
 
-    def test_fused_tanh_matches_explicit_states_and_gradients(self):
-        sequence = build(p2.PlainRNN).stack[0]
+    def test_fused_tanh_matches_explicit_states_and_gradients(self) -> None:
+        sequence = cast(p2.Recurrent, cast(p2.PlainRNN, build(p2.PlainRNN)).stack[0])
         eager = copy.deepcopy(sequence)
         eager.record_states = True
         x = torch.randn(2, 8, 16, requires_grad=True)
@@ -117,7 +121,7 @@ class AlgorithmTests(unittest.TestCase):
             torch.testing.assert_close(p.grad, q.grad)
         self.assertFalse(any('_fused' in k for k in sequence.state_dict()))
 
-    def test_gru_handout_equation(self):
+    def test_gru_handout_equation(self) -> None:
         x, h = torch.randn(2, 16), torch.randn(2, 16)
         cell = p4.GRUCell(TINY)
         r = torch.sigmoid(cell.reset.input(x) + cell.reset.hidden(h))
@@ -125,8 +129,8 @@ class AlgorithmTests(unittest.TestCase):
         candidate = torch.tanh(cell.input(x) + F.linear(r*h, cell.hidden.weight, cell.hidden.bias))
         torch.testing.assert_close(cell.step(cell.project(x), h), (1-z)*h + z*candidate)
 
-    def test_chunk_boundaries_preserve_bptt(self):
-        sequence = p2.Recurrent(TINY, p4.GRUCell)
+    def test_chunk_boundaries_preserve_bptt(self) -> None:
+        sequence = p2.Recurrent(TINY, cast(Callable[[LMConfig], p2.RecurrentCell], p4.GRUCell))
         reference = copy.deepcopy(sequence)
         reference.record_states = True
         x = torch.randn(2, 8, 16, requires_grad=True)
@@ -137,16 +141,18 @@ class AlgorithmTests(unittest.TestCase):
         torch.testing.assert_close(a, b)
         a[:, -1].sum().backward()
         b[:, -1].sum().backward()
+        assert x.grad is not None
+        assert y.grad is not None
         self.assertGreater(x.grad[:, 0].abs().sum().item(), 0)
         torch.testing.assert_close(x.grad, y.grad)
         for p, q in zip(sequence.parameters(), reference.parameters()):
             torch.testing.assert_close(p.grad, q.grad)
 
-    def test_editable_cells_compile_with_the_same_gradients(self):
+    def test_editable_cells_compile_with_the_same_gradients(self) -> None:
         # Check the editable cell path without compiling a CUDA job.
         for cls in (p4.GRUCell,):
             with self.subTest(cell=cls.__name__):
-                sequence = p2.Recurrent(TINY, cls)
+                sequence = p2.Recurrent(TINY, cast(Callable[[LMConfig], p2.RecurrentCell], cls))
                 other = copy.deepcopy(sequence)
                 x = torch.randn(2, 3, 16, requires_grad=True)
                 y = x.detach().clone().requires_grad_(True)
@@ -161,7 +167,7 @@ class AlgorithmTests(unittest.TestCase):
                 for p, q in zip(sequence.parameters(), other.parameters()):
                     torch.testing.assert_close(p.grad, q.grad)
 
-    def test_ema_keeps_branch_injections_at_full_strength(self):
+    def test_ema_keeps_branch_injections_at_full_strength(self) -> None:
         # Two constant branch injections (2, then 3) isolate the carry decay.
         for classes, value, gradient in (
                 ((p3.EMA01Transformer, p3.EMA01RNN), 3.2, .01),
@@ -178,7 +184,7 @@ class AlgorithmTests(unittest.TestCase):
                     result.sum().backward()
                     torch.testing.assert_close(x.grad, torch.full_like(x, gradient))
 
-    def test_half_mixes_two_previous_stream_states_and_keeps_gradients(self):
+    def test_half_mixes_two_previous_stream_states_and_keeps_gradients(self) -> None:
         for cls in (p3.HalfTransformer, p3.HalfRNN):
             model = build(cls)
             branches = (lambda x: 2*x, lambda x: 3*x, lambda x: 5*x)
@@ -192,31 +198,31 @@ class AlgorithmTests(unittest.TestCase):
                     result.sum().backward()
                     torch.testing.assert_close(x.grad, torch.full_like(x, expected))
 
-    def test_zero_query_attention_equals_uniform_raw_history(self):
+    def test_zero_query_attention_equals_uniform_raw_history(self) -> None:
         for attention, uniform in ((p3.AttentionTransformer, p3.UniformTransformer),
                                    (p3.AttentionRNN, p3.UniformRNN)):
             tokens = torch.arange(16).reshape(2, 8)
             torch.testing.assert_close(build(attention)(tokens), build(uniform)(tokens))
 
-    def test_blocked_attention_includes_partial_block_in_final_read(self):
+    def test_blocked_attention_includes_partial_block_in_final_read(self) -> None:
         for cls in (p3.Block2Transformer, p3.Block4Transformer, p3.Block2RNN, p3.Block4RNN):
             with self.subTest(model=cls.__name__):
                 # Six sublayers leave a partial block for block_size=4.
                 with redirect_stdout(io.StringIO()):
-                    model = build_model(replace(config(cls), model_config=replace(TINY, num_hidden_layers=3)), 'cpu')
+                    model = cast(p3.AttentionTransformer | p3.AttentionRNN, build_model(config(cls, replace(TINY, num_hidden_layers=3)), 'cpu'))
                 x = torch.randn(2, 8, 16)
-                context = {}
+                context: LayerContext = {}
                 if isinstance(model, p1.Transformer):
                     context['position_embeddings'] = model.model.rotary_emb(x, torch.arange(8)[None])
-                raw = []
+                raw: list[torch.Tensor] = []
                 for branch in model.branches():
-                    blocks = [sum(raw[i:i+model.block_size]) for i in range(0, len(raw), model.block_size)]
+                    blocks = [sum(raw[i:i+model.block_size], start=torch.zeros_like(x)) for i in range(0, len(raw), model.block_size)]
                     raw.append(branch(torch.stack([x] + blocks).mean(0), **context))
-                blocks = [sum(raw[i:i+model.block_size]) for i in range(0, len(raw), model.block_size)]
+                blocks = [sum(raw[i:i+model.block_size], start=torch.zeros_like(x)) for i in range(0, len(raw), model.block_size)]
                 expected = torch.stack([x] + blocks).mean(0)
                 torch.testing.assert_close(model.run_depth(x, **context), expected)
 
-    def test_probes_measure_real_hidden_gradients_and_restore_model(self):
+    def test_probes_measure_real_hidden_gradients_and_restore_model(self) -> None:
         tokens = torch.arange(16).reshape(2, 8)
         for cls in (p1.NoQKNormTransformer, p2.ModernRNN, p2.GatedOutputRNN,
                     p3.AttentionRNN, p4.GRU):
@@ -237,7 +243,7 @@ class AlgorithmTests(unittest.TestCase):
         for head in attention['first_mass']:
             torch.testing.assert_close(torch.tensor(head), torch.tensor(attention['uniform_first_self']))
 
-    def test_context_controls_preserve_positions_and_reset_state(self):
+    def test_context_controls_preserve_positions_and_reset_state(self) -> None:
         tokens = torch.arange(16).reshape(2, 8)
         for cls in (p1.Transformer, p2.RoPERNN, p4.GRU):
             model = build(cls)
@@ -251,23 +257,24 @@ class AlgorithmTests(unittest.TestCase):
                 torch.testing.assert_close(actual, expected)
                 self.assertTrue(model.training)
 
-    def test_shared_checkpoint_measurement_example_locally(self):
+    def test_shared_checkpoint_measurement_example_locally(self) -> None:
         from experiments.a4_stability.measure_default import measure
         with tempfile.TemporaryDirectory() as folder:
             cfg = sweeps.config('d8', model_config=replace(TINY, context_length=512, num_hidden_layers=1))
             with redirect_stdout(io.StringIO()):
                 model = build_model(cfg, 'cpu')
+            assert cfg.run_name is not None
             save_model(model, Path(folder)/cfg.run_name, metadata=dict(model_builder=cfg.model_builder))
-            validation = {'input_ids': (np.arange(512)[None] % 32).astype('uint16')}
+            validation: dict[str, NDArray[np.uint16]] = {'input_ids': (np.arange(512)[None] % 32).astype('uint16')}
             class Rows:
-                def __getitem__(self, key):
+                def __getitem__(self, key: str) -> dict[str, NDArray[np.uint16]]:
                     return validation
             with patch('data.load_token_dataset', return_value=Rows()):
-                measured = measure(cfg.run_name, folder, 'cpu')
+                measured = measure(cfg.run_name, Path(folder), 'cpu')
             self.assertEqual(len(measured['context_loss_increase']), 6)
             self.assertIn('depth', measured['last'])
 
-    def test_native_training_logs_rms_and_writes_custom_checkpoints(self):
+    def test_native_training_logs_rms_and_writes_custom_checkpoints(self) -> None:
         for cls in (p3.Block2Transformer, p4.GRU):
             with self.subTest(model=cls.__name__), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -276,7 +283,9 @@ class AlgorithmTests(unittest.TestCase):
                     path.mkdir()
                     np.random.default_rng(0).integers(0, 32, size=(8, 8), dtype=np.uint16).tofile(path/'tokens.bin')
                     (path/'metadata.json').write_text(json.dumps(dict(dtype='uint16', num_sequences=8, seq_len=8)))
-                cfg = config(cls, train_dataset=TokenDatasetConfig('train', 'test', 8, path=str(root/'train')),
+                cfg = training_config(cast(type[A4Model], cls), problem=1, model_config=TINY, precision='fp32',
+                             torch_compile_mode=None,
+                             train_dataset=TokenDatasetConfig('train', 'test', 8, path=str(root/'train')),
                              val_dataset=TokenDatasetConfig('val', 'test', 8, path=str(root/'val')),
                              num_train_sequences=8, num_epochs=2., batch_size=4, num_evals=4, warmup_steps=0,
                              data_seed=None, model_dir=str(root/'models'), wandb_online=True,

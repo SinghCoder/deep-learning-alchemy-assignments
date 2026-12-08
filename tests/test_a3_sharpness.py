@@ -6,7 +6,9 @@ Run with: python -B -m unittest discover -s tests -p 'test_a3_sharpness.py'
 import os
 import pickle
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
+from typing import ClassVar
 
 import torch
 
@@ -16,7 +18,7 @@ from torch.func import functional_call
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from lr_schedules import build_scheduler
-from metric_logging import AFTER_BACKWARD, MetricLogger, importable_metric_loggers
+from metric_logging import AFTER_BACKWARD, LoggerContext, MetricLogger, importable_metric_loggers
 from optimizers import build_optimizer
 from sharpness_logging import ProbeHessian, SharpnessLogger, adam_scales, top_eigenpair
 from model_config import LMConfig
@@ -27,7 +29,7 @@ INPUTS = torch.tensor([[1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1], [0, 0, 1, 1, 2, 2
                        [7, 8, 9, 10, 7, 8], [3, 1, 4, 1, 5, 9]])
 
 
-def tiny_model(seed=0):
+def tiny_model(seed: int = 0) -> AutoregressiveLM:
     torch.manual_seed(seed)
     config = LMConfig(name="tiny", vocab_size=11, context_length=6, hidden_size=8,
                       intermediate_size=12, num_hidden_layers=1, num_attention_heads=2,
@@ -40,11 +42,11 @@ def tiny_model(seed=0):
     return model.eval()
 
 
-def dense_hessian(model, input_ids):
+def dense_hessian(model: AutoregressiveLM, input_ids: torch.Tensor) -> torch.Tensor:
     named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     flat = torch.cat([p.detach().reshape(-1) for _, p in named])
 
-    def loss(vector):
+    def loss(vector: torch.Tensor) -> torch.Tensor:
         tensors, offset = {}, 0
         for name, p in named:
             tensors[name] = vector[offset:offset + p.numel()].view(p.shape)
@@ -55,19 +57,31 @@ def dense_hessian(model, input_ids):
     return torch.autograd.functional.hessian(loss, flat)
 
 
+def logger_context(
+    model: AutoregressiveLM, optimizer: torch.optim.Optimizer, step: int
+) -> LoggerContext:
+    config = TrainConfig(num_micro_batches=1)
+    scheduler = build_scheduler(optimizer, "linear", warmup_steps=0, total_steps=1)
+    return LoggerContext(config, step, model, optimizer, scheduler, INPUTS, torch.tensor(1.0), {})
+
+
 class SharpnessTests(unittest.TestCase):
+    model: ClassVar[AutoregressiveLM]
+    H: ClassVar[torch.Tensor]
+    top: ClassVar[float]
+
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls) -> None:
         cls.model = tiny_model()
         cls.H = dense_hessian(cls.model, INPUTS)
         cls.top = float(torch.linalg.eigvalsh(cls.H)[-1])
 
-    def test_hvp_matches_dense(self):
+    def test_hvp_matches_dense(self) -> None:
         v = torch.randn(self.H.shape[0])
         with ProbeHessian(self.model, INPUTS, chunk=2) as op:
             torch.testing.assert_close(op.hvp(v), self.H @ v, rtol=1e-4, atol=1e-5)
 
-    def test_top_eigenvalue_and_warm_start(self):
+    def test_top_eigenvalue_and_warm_start(self) -> None:
         with ProbeHessian(self.model, INPUTS, chunk=3) as op:
             value, vector, residual = top_eigenpair(op.hvp, op.size, op.device, steps=60)
             self.assertAlmostEqual(value, self.top, delta=1e-4 * abs(self.top))
@@ -75,7 +89,7 @@ class SharpnessTests(unittest.TestCase):
             again, _, _ = top_eigenpair(op.hvp, op.size, op.device, steps=3, start=vector)
             self.assertAlmostEqual(again, self.top, delta=1e-3 * abs(self.top))
 
-    def test_preconditioned_matches_dense(self):
+    def test_preconditioned_matches_dense(self) -> None:
         model = tiny_model()
         optimizer = build_optimizer(model, optimizer_name="adamw", learning_rate=1e-3,
                                     weight_decay=0.0, beta1=0.9, beta2=0.95)
@@ -85,6 +99,7 @@ class SharpnessTests(unittest.TestCase):
         H = dense_hessian(model, INPUTS)
         with ProbeHessian(model, INPUTS) as op:
             s = adam_scales(optimizer, op.params)
+            assert s is not None
             dense = float(torch.linalg.eigvalsh(s[:, None] * H * s[None, :])[-1])
             value, _, _ = top_eigenpair(lambda v: s * op.hvp(s * v), op.size, op.device, steps=80)
         self.assertAlmostEqual(value, dense, delta=1e-3 * abs(dense))
@@ -92,15 +107,14 @@ class SharpnessTests(unittest.TestCase):
                               beta1=0.0, beta2=0.95)
         self.assertIsNone(adam_scales(sgd, list(model.parameters())))
 
-    def test_logger_records_and_leaves_model_alone(self):
+    def test_logger_records_and_leaves_model_alone(self) -> None:
         model = tiny_model()
         model.train()
         optimizer = build_optimizer(model, optimizer_name="sgd", learning_rate=0.1, weight_decay=0.0,
                                     beta1=0.0, beta2=0.95)
         before = [p.detach().clone() for p in model.parameters()]
         logger = SharpnessLogger(every=5, cold_steps=60)
-        ctx = SimpleNamespace(config=SimpleNamespace(num_micro_batches=1), step=10, model=model,
-                              optimizer=optimizer, input_ids=INPUTS, loss=torch.tensor(1.0), val_batches={})
+        ctx = logger_context(model, optimizer, 10)
         logger.setup(ctx)
         stats = logger(ctx)
         self.assertAlmostEqual(stats["sharpness/lambda_max"], float(torch.linalg.eigvalsh(dense_hessian(model, INPUTS))[-1]), delta=1e-3 * abs(self.top))
@@ -113,9 +127,9 @@ class SharpnessTests(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in model.parameters()))
         for p, q in zip(model.parameters(), before):
             torch.testing.assert_close(p, q)
-        self.assertEqual(logger(SimpleNamespace(**{**ctx.__dict__, "step": 11})), {})
+        self.assertEqual(logger(replace(ctx, step=11)), {})
 
-    def test_heldout_rows_are_the_reference_probe(self):
+    def test_heldout_rows_are_the_reference_probe(self) -> None:
         # The probe behind the reference answers: positions 600,256 + [0, 64) of
         # the seed-42 permutation of the 9.6M-row source.
         import numpy as np
@@ -133,7 +147,7 @@ class SharpnessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             heldout_rows(TrainConfig(num_train_sequences=700_000))
 
-    def test_logger_instance_survives_modal_transport(self):
+    def test_logger_instance_survives_modal_transport(self) -> None:
         loggers = importable_metric_loggers((MetricLogger(AFTER_BACKWARD, SharpnessLogger(every=7, probe="heldout")),))
         restored = pickle.loads(pickle.dumps(loggers))[0].fn
         self.assertIsInstance(restored, SharpnessLogger)
@@ -142,22 +156,21 @@ class SharpnessTests(unittest.TestCase):
         default = importable_metric_loggers(TrainConfig.metric_loggers)
         self.assertEqual(default[0].fn, "module_rms_logging:log_module_rms")
 
-    def test_kinds(self):
+    def test_kinds(self) -> None:
         model = tiny_model()
         optimizer = build_optimizer(model, optimizer_name="adamw", learning_rate=1e-3,
                                     weight_decay=0.0, beta1=0.9, beta2=0.95)
         causal_lm_loss(model(input_ids=INPUTS), INPUTS).backward()
         optimizer.step()
         optimizer.zero_grad()
-        ctx = SimpleNamespace(config=SimpleNamespace(num_micro_batches=1), step=0, model=model,
-                              optimizer=optimizer, input_ids=INPUTS, loss=torch.tensor(1.0), val_batches={})
+        ctx = logger_context(model, optimizer, 0)
         stats = SharpnessLogger(kinds=("pre",))(ctx)
         self.assertIn("sharpness/eta_lambda_pre", stats)
         self.assertNotIn("sharpness/eta_lambda", stats)
 
 
 class ConfigTests(unittest.TestCase):
-    def test_step_schedule(self):
+    def test_step_schedule(self) -> None:
         p = torch.nn.Parameter(torch.zeros(1))
         optimizer = torch.optim.SGD([p], lr=0.01)
         scheduler = build_scheduler(optimizer, "step3x0.5", warmup_steps=0, total_steps=10)
@@ -170,9 +183,11 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_scheduler(optimizer, "step3", warmup_steps=0, total_steps=10)
 
-    def test_embedding_init_scale(self):
+    def test_embedding_init_scale(self) -> None:
         base = build_model(TrainConfig(model_name="d4"), device="cpu")
         scaled = build_model(TrainConfig(model_name="d4", embedding_init_scale=16.0), device="cpu")
+        assert isinstance(base, AutoregressiveLM)
+        assert isinstance(scaled, AutoregressiveLM)
         torch.testing.assert_close(scaled.get_input_embeddings().weight, 16 * base.get_input_embeddings().weight)
         torch.testing.assert_close(scaled.get_output_embeddings().weight, base.get_output_embeddings().weight)
         self.assertNotEqual(training_run_name(TrainConfig()), training_run_name(TrainConfig(embedding_init_scale=16.0)))
@@ -180,14 +195,14 @@ class ConfigTests(unittest.TestCase):
 
 
 class StarterTests(unittest.TestCase):
-    def test_measurement_steps_match_tokens(self):
+    def test_measurement_steps_match_tokens(self) -> None:
         from experiments.a3_optimization.p3_edge_of_stability import measurement_steps
         base = measurement_steps(64)
         self.assertEqual(base[:3], [0, 16, 32])
         self.assertEqual(base[-1], 2700)
         self.assertEqual([s // 4 for s in measurement_steps(16)[:3]], base[:3])
 
-    def test_starter_runs_are_valid(self):
+    def test_starter_runs_are_valid(self) -> None:
         from experiments.a3_optimization.p3_edge_of_stability import RUNS, full_batch, minibatch
         from train import checked_train_config
         for config in RUNS + [full_batch(64, 500, every=40, optimizer_name="adamw",
@@ -198,7 +213,7 @@ class StarterTests(unittest.TestCase):
         self.assertEqual(full_batch(32, 10).beta1, 0.0)
         self.assertEqual(full_batch(32, 10, optimizer_name="adamw").beta1, TrainConfig.beta1)
 
-    def test_history_reads_preconditioned_only_runs(self):
+    def test_history_reads_preconditioned_only_runs(self) -> None:
         from experiments.a3_optimization import sharpness
         rows = [{"optimizer_step": 0, "train_loss": 7.0},
                 {"optimizer_step": 1, "train_loss": 6.0, "learning_rate": 0.003,

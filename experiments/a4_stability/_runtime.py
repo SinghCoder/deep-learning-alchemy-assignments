@@ -3,29 +3,105 @@
 Algorithms live in the problem files. Every editable path calls cell.project()
 and cell.step(); state is never detached between chunks. Probes run eagerly.
 """
+from collections.abc import Callable, Iterator
+from typing import Protocol, cast
 import torch
-from torch import nn
+from torch import Tensor, nn
 from module_rms_logging import log_module_rms
+from model_config import LMConfig
 
 CHUNK_SIZE = 16
 
 
+class RecurrentCell(Protocol):
+    """Operations needed by the shared recurrent execution path."""
+
+    def project(self, x: Tensor) -> tuple[Tensor, ...]: ...
+
+    def step(self, projected: tuple[Tensor, ...], h: Tensor) -> Tensor: ...
+
+
+class TanhCell(RecurrentCell, Protocol):
+    """Linear maps required for the optimized tanh-RNN adapter."""
+
+    # Input map converts each token representation to hidden width.
+    input: nn.Linear
+
+    # Recurrent map transforms the previous hidden state.
+    hidden: nn.Linear
+
+
+class RecurrentSequence(Protocol):
+    """Sequence model state read by the shared recurrent executor."""
+
+    # Cell exposes per-token projection and update operations.
+    cell: RecurrentCell
+
+    # Config supplies the hidden width used to initialize recurrent state.
+    config: LMConfig
+
+    # Enables retention of intermediate states for diagnostics.
+    record_states: bool
+
+    # Retained per-token hidden states when record_states is enabled.
+    states: list[Tensor]
+
+    # Training flag controls fused recurrent execution behavior.
+    training: bool
+
+    # Cached compiled executor, initialized lazily for CUDA inputs.
+    _compiled: Callable[[tuple[Tensor, ...], Tensor], tuple[Tensor, Tensor]]
+
+    def cell_steps(self, projected: tuple[Tensor, ...], h: Tensor) -> tuple[Tensor, Tensor]: ...
+
+
+class CapturableStack(Protocol):
+    """Module state used while installing the optional CUDA graph wrapper."""
+
+    # Controls whether captured replay is valid in the current mode.
+    training: bool
+
+    # Hook table is temporarily cleared while CUDA graph capture runs.
+    _forward_hooks: dict[int, object]
+
+    # Cached hooks keep captured backward gradients from accumulating.
+    _grad_hooks: list[torch.utils.hooks.RemovableHandle]
+
+    # Tracks whether captured replay is awaiting its matching backward pass.
+    _inflight: bool
+
+    # Indicates that the original forward method has a graph-aware wrapper.
+    _captured: bool
+
+    # Instance-level forward method swapped during graph setup.
+    forward: Callable[..., Tensor]
+
+    def __call__(self, inputs: Tensor) -> Tensor: ...
+
+    def parameters(self) -> Iterator[nn.Parameter]: ...
+
+
 @torch.compiler.disable
-def fused_tanh(sequence, x):
+def fused_tanh(sequence: RecurrentSequence, x: Tensor) -> Tensor:
     if not hasattr(sequence, '_fused'):
         with torch.random.fork_rng(devices=[]):
             view = nn.RNN(x.shape[-1], x.shape[-1], batch_first=True)
-        cell = sequence.cell
-        view.weight_ih_l0, view.weight_hh_l0 = cell.input.weight, cell.hidden.weight
-        view.bias_ih_l0, view.bias_hh_l0 = cell.input.bias, cell.hidden.bias
+        tanh_cell = cast(TanhCell, sequence.cell)
+        view.weight_ih_l0, view.weight_hh_l0 = tanh_cell.input.weight, tanh_cell.hidden.weight
+        view.bias_ih_l0, view.bias_hh_l0 = tanh_cell.input.bias, tanh_cell.hidden.bias
         # This is a view of existing parameters, not another registered layer.
         object.__setattr__(sequence, '_fused', view)
-    view = sequence._fused
+    view = cast(nn.RNN, getattr(sequence, '_fused'))
     view.train(sequence.training or torch.is_grad_enabled())
     return view(x.contiguous())[0]
 
 
-def steps(cell, projected, h, states=None):
+def steps(
+    cell: RecurrentCell,
+    projected: tuple[Tensor, ...],
+    h: Tensor,
+    states: list[Tensor] | None = None,
+) -> tuple[Tensor, Tensor]:
     outputs = []
     for t in range(projected[0].shape[1]):
         h = cell.step(tuple(p[:, t] for p in projected), h)
@@ -36,7 +112,7 @@ def steps(cell, projected, h, states=None):
     return torch.stack(outputs, 1), h
 
 
-def recurrence(sequence, x):
+def recurrence(sequence: RecurrentSequence, x: Tensor) -> Tensor:
     projected = sequence.cell.project(x)
     h = x.new_zeros(x.shape[0], sequence.config.hidden_size)
     if sequence.record_states:
@@ -59,15 +135,15 @@ def recurrence(sequence, x):
 
 
 @torch.compiler.disable
-def run_stack(stack, inputs):
+def run_stack(stack: nn.Module, inputs: Tensor) -> Tensor:
     """Capture the complete GRU stack, including its depth norms and MLPs."""
     if (inputs.is_cuda and stack.training and torch.is_grad_enabled()
             and not hasattr(stack, '_captured')):
-        _capture(stack, inputs)
+        _capture(cast(CapturableStack, stack), inputs)
     return stack(inputs)
 
 
-def _capture(stack, inputs):
+def _capture(stack: CapturableStack, inputs: Tensor) -> None:
     original = stack.forward
     enabled = torch.is_autocast_enabled('cuda')
     dtype = torch.get_autocast_dtype('cuda')
@@ -79,7 +155,7 @@ def _capture(stack, inputs):
         sampling, log_module_rms.capture = log_module_rms.capture, False
         hooks, stack._forward_hooks = stack._forward_hooks, {}
         try:
-            torch.cuda.make_graphed_callables(stack, (sample,), num_warmup_iters=3, allow_unused_input=True)
+            torch.cuda.make_graphed_callables(cast(nn.Module, stack), (sample,), num_warmup_iters=3, allow_unused_input=True)
         finally:
             stack._forward_hooks = hooks
             log_module_rms.capture = sampling
@@ -90,12 +166,12 @@ def _capture(stack, inputs):
     signature = (sample.shape, sample.dtype, sample.device, sample.stride())
     stack._inflight = False
 
-    def backward_started(gradient):
+    def backward_started(gradient: Tensor) -> Tensor:
         stack._inflight = False
         return gradient
 
     @torch.compiler.disable
-    def forward(x, **context):
+    def forward(x: Tensor, **context: Tensor) -> Tensor:
         matches = (x.shape, x.dtype, x.device, x.stride()) == signature
         if (stack.training and torch.is_grad_enabled() and matches and x.requires_grad
                 and not stack._inflight and not context

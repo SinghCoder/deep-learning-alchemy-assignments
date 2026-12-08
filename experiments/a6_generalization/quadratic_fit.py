@@ -13,24 +13,28 @@ import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from collections.abc import Sequence
+from numpy.typing import ArrayLike
+from ._types import FloatArray, LRWDRun
 
 import numpy as np
+from numpy.typing import NDArray
 
 COLORS = ('#5178D5', '#7030A0', '#2B8D6E')
 
 
-def features(u, v):
+def features(u: ArrayLike, v: ArrayLike) -> FloatArray:
     u, v = np.broadcast_arrays(u, v)
     return np.stack((np.ones_like(u), u, v, u * u, u * v, v * v), axis=-1)
 
 
 @dataclass
 class QuadraticFit:
-    coefficients: np.ndarray
-    log_centers: np.ndarray
+    coefficients: FloatArray
+    log_centers: FloatArray
     rmse: float
 
-    def predict(self, lr, wd):
+    def predict(self, lr: ArrayLike, wd: ArrayLike) -> FloatArray:
         """Evaluate a+b*u+c*v+d*u**2+e*u*v+f*v**2 in centered log space."""
         lr, wd = np.asarray(lr, dtype=float), np.asarray(wd, dtype=float)
         if np.any(lr <= 0) or np.any(wd <= 0):
@@ -41,7 +45,7 @@ class QuadraticFit:
         )
 
 
-def fit_quadratic(lr, wd, loss):
+def fit_quadratic(lr: ArrayLike, wd: ArrayLike, loss: ArrayLike) -> QuadraticFit:
     """Fit the six coefficients by least squares, excluding zero-WD controls."""
     lr, wd, loss = [np.asarray(x, dtype=float) for x in (lr, wd, loss)]
     if lr.ndim != 1 or lr.shape != wd.shape or lr.shape != loss.shape:
@@ -63,7 +67,7 @@ def fit_quadratic(lr, wd, loss):
     )
 
 
-def plot_example(runs, output):
+def plot_example(runs: Sequence[LRWDRun], output: str | Path) -> QuadraticFit:
     import matplotlib
 
     matplotlib.use('Agg')
@@ -133,7 +137,7 @@ def plot_example(runs, output):
     return fit
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         'runs',

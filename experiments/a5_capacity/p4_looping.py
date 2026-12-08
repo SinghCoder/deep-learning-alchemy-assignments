@@ -2,13 +2,23 @@
 import torch
 from torch import nn
 from copy import deepcopy
+from torch.utils.hooks import RemovableHandle
+from typing import Any
+from typing_extensions import Unpack
 from modeling import AutoregressiveLM
+from model_config import LMConfig
+from ._types import ModelOptions
 
 
 class LoopLM(AutoregressiveLM):
-    def __init__(self, config, *, passes=6, core_size=None, boundary_norm=False,
-                 recall=0., final_boundary=True, tied=True, switch_step=None,
-                 switch_to='unique', merge='mean', **kwargs):
+    _tied: torch.Tensor  # Checkpointed sharing mode.
+    _steps: torch.Tensor  # Checkpointed optimizer update count.
+
+    def __init__(self, config: LMConfig, *, passes: int = 6, core_size: int | None = None,
+                 boundary_norm: bool = False, recall: float = 0.,
+                 final_boundary: bool = True, tied: bool = True,
+                 switch_step: int | None = None, switch_to: str = 'unique',
+                 merge: str = 'mean', **kwargs: Unpack[ModelOptions]) -> None:
         super().__init__(config, **kwargs)
         if not isinstance(passes, int) or passes < 1:
             raise ValueError('passes must be a positive integer.')
@@ -41,7 +51,7 @@ class LoopLM(AutoregressiveLM):
         self.model.layers = nn.ModuleList([blocks[0], *middle_blocks, blocks[-1]])
 
     @torch.no_grad()
-    def set_sharing(self, tied, merge='mean'):
+    def set_sharing(self, tied: bool, merge: str = 'mean') -> None:
         """Clone each occurrence to untie; average corresponding blocks to tie."""
         if merge not in ('mean', 'first'):
             raise ValueError('merge must be mean or first.')
@@ -66,16 +76,20 @@ class LoopLM(AutoregressiveLM):
         self._tied.fill_(tied)
         self.tied = tied
 
-    def _load_from_state_dict(self, state_dict, prefix, *args):
+    def _load_from_state_dict(self, state_dict: dict[str, Any], prefix: str,
+                              local_metadata: dict[str, Any], strict: bool,
+                              missing_keys: list[str], unexpected_keys: list[str],
+                              error_msgs: list[str]) -> None:
         # Restore parameter aliases before loading either model or Adam state.
         self.set_sharing(bool(state_dict[prefix + '_tied']), merge='first')
         self.completed_steps = int(state_dict[prefix + '_steps'])
-        super()._load_from_state_dict(state_dict, prefix, *args)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
 
-    def attach_optimizer(self, optimizer):
+    def attach_optimizer(self, optimizer: torch.optim.Optimizer) -> tuple[RemovableHandle, RemovableHandle]:
         """Reset Adam once at the switch; retain the scheduler's optimizer object."""
         from optimizers import build_masked_weight_decay_parameter_groups
-        def refresh_groups():
+        def refresh_groups() -> None:
             decay = max(g['weight_decay'] for g in optimizer.param_groups)
             groups = build_masked_weight_decay_parameter_groups(self, decay)
             if len(groups) != len(optimizer.param_groups):
@@ -85,7 +99,7 @@ class LoopLM(AutoregressiveLM):
             optimizer.state.clear()
             optimizer.zero_grad(set_to_none=True)
         load_hook = self.register_load_state_dict_post_hook(lambda *unused: refresh_groups())
-        def finish(*unused):
+        def finish(*unused: object) -> None:
             self.completed_steps += 1
             self._steps.fill_(self.completed_steps)
             if self.switch_step is None or self.completed_steps != self.switch_step:
@@ -100,11 +114,13 @@ class LoopLM(AutoregressiveLM):
         return load_hook, optimizer.register_step_post_hook(finish)
 
     @property
-    def executed_depth(self):
+    def executed_depth(self) -> int:
         passes = self.passes if self.eval_passes is None else self.eval_passes
         return 2 + self.core_size * passes
 
-    def forward(self, input_ids=None, attention_mask=None, position_ids=None):
+    def forward(self, input_ids: torch.Tensor | None = None,
+                attention_mask: torch.Tensor | None = None,
+                position_ids: torch.Tensor | None = None) -> torch.Tensor:
         passes = self.passes if self.eval_passes is None else self.eval_passes
         if not isinstance(passes, int) or passes < 1:
             raise ValueError('Evaluation passes must be a positive integer.')

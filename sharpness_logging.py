@@ -51,24 +51,56 @@ FP32 with the math attention kernel. On 64 sequences of a d8 model one
 measurement takes about a minute on an RTX A6000.
 """
 
-from contextlib import contextmanager
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 import math
+from types import TracebackType
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from metric_logging import LoggerContext
+
+if TYPE_CHECKING:
+    from train import TrainConfig
 
 HELDOUT_START, HELDOUT_SEQUENCES = 600_256, 64
 FAMILIES = (("embed_tokens", "embedding"), ("lm_head", "head"), ("self_attn", "attention"),
             ("mlp", "mlp"), ("norm", "norm"))
 
 
-def family(name):
+def family(name: str) -> str:
     return next((label for key, label in FAMILIES if key in name), "other")
 
 
 class SharpnessLogger:
-    def __init__(self, every=25, steps=None, probe="batch", kinds=("raw", "pre"), chunk=4,
-                 cold_steps=16, warm_steps=10):
+    """Measure raw and Adam-preconditioned top Hessian eigenvalues.
+
+    Attributes:
+        every: Measurement interval when ``steps`` is not specified.
+        steps: Explicit update indices to measure, if supplied.
+        probe: Source of probe sequences (``batch`` or ``heldout``).
+        kinds: Sharpness variants to measure (``raw`` and/or ``pre``).
+        chunk: Probe sequences processed per Hessian-vector product.
+        cold_steps: Lanczos iterations for the first measurement.
+        warm_steps: Lanczos iterations for subsequent measurements.
+        vectors: Warm-start vectors, keyed by sharpness variant.
+        heldout: Cached held-out token rows, loaded on first use.
+    """
+
+    def __init__(
+        self,
+        every: int = 25,
+        steps: Iterable[int] | None = None,
+        probe: str = "batch",
+        kinds: Iterable[str] = ("raw", "pre"),
+        chunk: int = 4,
+        cold_steps: int = 16,
+        warm_steps: int = 10,
+    ) -> None:
         """Measure at every `every`-th update, or at the updates listed in `steps`.
 
         kinds: "raw" for lambda_max(H), "pre" for the preconditioned sharpness
@@ -88,31 +120,41 @@ class SharpnessLogger:
         self.warm_steps = warm_steps
         self._reset()
 
-    def _reset(self):
-        self.vectors = {}
-        self.heldout = None
+    def _reset(self) -> None:
+        self.vectors: dict[str, torch.Tensor] = {}
+        self.heldout: torch.Tensor | None = None
 
-    def setup(self, ctx):
+    def setup(self, ctx: LoggerContext) -> None:
         self._reset()
         if self.probe == "batch" and ctx.config.num_micro_batches != 1:
             raise ValueError("probe='batch' needs num_micro_batches=1 (it sees only one micro-batch).")
 
-    def close(self):
+    def close(self) -> None:
         self._reset()
 
-    def measured(self, step):
+    def measured(self, step: int) -> bool:
         return step in self.steps if self.steps is not None else step % self.every == 0
 
-    def __call__(self, ctx):
+    def __call__(self, ctx: LoggerContext) -> dict[str, float]:
+        if ctx.loss is None:
+            return {}
         if not self.measured(ctx.step) or not torch.isfinite(ctx.loss).item():
             return {}
         device = next(ctx.model.parameters()).device
-        tokens = ctx.input_ids if self.probe == "batch" else self._heldout(ctx.config, device)
+        if self.probe == "batch":
+            if ctx.input_ids is None:
+                return {}
+            tokens = ctx.input_ids
+        else:
+            tokens = self._heldout(ctx.config, device)
         lr = ctx.optimizer.param_groups[0]["lr"]
-        stats = {}
+        stats: dict[str, float] = {}
         with ProbeHessian(ctx.model, tokens, chunk=self.chunk) as op:
+            assert op.loss is not None
             stats["probe_loss"] = op.loss
-            kinds = {"": op.hvp} if "raw" in self.kinds else {}
+            kinds: dict[str, Callable[[torch.Tensor], torch.Tensor]] = (
+                {"": op.hvp} if "raw" in self.kinds else {}
+            )
             scales = adam_scales(ctx.optimizer, op.params) if "pre" in self.kinds else None
             if scales is not None:
                 kinds["_pre"] = lambda v: scales * op.hvp(scales * v)
@@ -131,13 +173,13 @@ class SharpnessLogger:
               + " ".join(f"{k}={v:.6g}" for k, v in stats.items()), flush=True)
         return {f"sharpness/{k}": v for k, v in stats.items()}
 
-    def _heldout(self, config, device):
+    def _heldout(self, config: TrainConfig, device: torch.device) -> torch.Tensor:
         if self.heldout is None:
             self.heldout = heldout_rows(config).to(device=device, dtype=torch.long)
         return self.heldout
 
 
-def heldout_rows(config):
+def heldout_rows(config: TrainConfig) -> torch.Tensor:
     """The 64 held-out probe sequences (see the module docstring)."""
     import numpy as np
 
@@ -147,13 +189,17 @@ def heldout_rows(config):
         raise ValueError("The held-out probe overlaps the training rows.")
     source = load_token_dataset(config.train_dataset, "train", data_seed=None)
     seed = 42 if config.data_seed is None else config.data_seed
-    order = global_shuffle_prefix_indices(source.total_sequences, HELDOUT_START + HELDOUT_SEQUENCES, seed)
+    order = global_shuffle_prefix_indices(
+        source.total_sequences, HELDOUT_START + HELDOUT_SEQUENCES, seed
+    )
     rows = np.stack([np.asarray(source.tokens[i]) for i in order[HELDOUT_START:]])
     return torch.from_numpy(rows.astype(np.int64))
 
 
 @contextmanager
-def fp32_evaluation(model, device):
+def fp32_evaluation(
+    model: torch.nn.Module, device: torch.device
+) -> Iterator[None]:
     """Eval mode, FP32, math attention (it has a double backward), RNG left untouched."""
     modes = [(module, module.training) for module in model.modules()]
     devices = [device.index] if device.type == "cuda" else []
@@ -173,15 +219,31 @@ class ProbeHessian:
     The probe is processed `chunk` sequences at a time; each product rebuilds one
     chunk's double-backward graph, so memory is bounded by a single chunk. The
     model's .grad fields are never touched.
+
+    Attributes:
+        loss_fn: Mean next-token loss used to form the Hessian.
+        model: Model whose parameters define the Hessian.
+        chunks: Probe batches used in each loss evaluation.
+        weights: Each chunk's share of the full probe loss.
+        families: Parameter-family label for each trainable parameter.
+        params: Trainable model parameters in flattening order.
+        size: Total number of scalar parameters.
+        device: Device on which the model parameters reside.
+        loss: Mean probe loss, populated on context entry.
+        _context: Evaluation-mode and precision context while active.
     """
 
-    def __init__(self, model, probe, chunk=4):
+    def __init__(
+        self, model: torch.nn.Module, probe: torch.Tensor, chunk: int = 4
+    ) -> None:
         from train import causal_lm_loss
 
-        self.loss_fn = causal_lm_loss
+        self.loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = (
+            causal_lm_loss
+        )
         self.model = model
         self.chunks = list(probe.split(chunk))
-        self.weights = [len(c) / len(probe) for c in self.chunks]
+        self.weights: list[float] = [len(c) / len(probe) for c in self.chunks]
         named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
         self.families = [family(n) for n, _ in named]
         self.params = [p for _, p in named]
@@ -189,10 +251,10 @@ class ProbeHessian:
             raise ValueError("Sharpness needs FP32 weights (precision='mp').")
         self.size = sum(p.numel() for p in self.params)
         self.device = self.params[0].device
-        self.loss = None
-        self._context = None
+        self.loss: float | None = None
+        self._context: AbstractContextManager[None] | None = None
 
-    def __enter__(self):
+    def __enter__(self) -> ProbeHessian:
         self._context = fp32_evaluation(self.model, self.device)
         self._context.__enter__()
         self.loss = 0.0
@@ -201,7 +263,7 @@ class ProbeHessian:
                 self.loss += w * float(self.loss_fn(self.model(input_ids=chunk), chunk))
         return self
 
-    def hvp(self, vector):
+    def hvp(self, vector: torch.Tensor) -> torch.Tensor:
         out = torch.zeros_like(vector)
         for w, chunk in zip(self.weights, self.chunks):
             loss = self.loss_fn(self.model(input_ids=chunk), chunk)
@@ -212,23 +274,31 @@ class ProbeHessian:
                                 for p, h in zip(self.params, products)]), alpha=w)
         return out.detach()
 
-    def mass(self, vector):
+    def mass(self, vector: torch.Tensor) -> dict[str, float]:
         """Squared norm of a unit vector in each parameter family."""
-        out, offset = {}, 0
+        out: dict[str, float] = {}
+        offset = 0
         for label, p in zip(self.families, self.params):
             piece = vector[offset:offset + p.numel()]
             out[label] = out.get(label, 0.0) + float(piece.square().sum())
             offset += p.numel()
         return out
 
-    def __exit__(self, *exc):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
         context, self._context = self._context, None
         if context is not None:
-            context.__exit__(*exc)
+            context.__exit__(exc_type, exc, traceback)
         return False
 
 
-def adam_scales(optimizer, params):
+def adam_scales(
+    optimizer: torch.optim.Optimizer, params: Sequence[torch.nn.Parameter]
+) -> torch.Tensor | None:
     """D^-1/2 as a flat vector, D = sqrt(v / (1 - beta2^t)) + eps; None for SGD or before step 1."""
     groups = {id(p): g for g in optimizer.param_groups for p in g["params"]}
     scales = []
@@ -243,7 +313,14 @@ def adam_scales(optimizer, params):
     return torch.cat(scales)
 
 
-def top_eigenpair(matvec, size, device, steps, start=None, seed=0):
+def top_eigenpair(
+    matvec: Callable[[torch.Tensor], torch.Tensor],
+    size: int,
+    device: torch.device,
+    steps: int,
+    start: torch.Tensor | None = None,
+    seed: int = 0,
+) -> tuple[float, torch.Tensor, float]:
     """Top eigenvalue of a symmetric operator by fully reorthogonalized Lanczos.
 
     Returns (value, unit vector, relative residual ||A u - value u|| / |value|).

@@ -4,7 +4,7 @@ import os
 import time
 from dataclasses import replace
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 import modal
 
@@ -31,8 +31,74 @@ if TYPE_CHECKING:
 DEFAULT_MODAL_GPU = "H100"
 
 
-def _print_launched_training_jobs(jobs):
-    launched_jobs = [job for job in jobs if not job.get("skipped")]
+class SkippedTrainingJob(TypedDict):
+    """Requested Modal job skipped because its model already exists."""
+
+    # Position of this requested model in the launch batch.
+    job_index: int
+    # No remote invocation exists for a skipped job.
+    modal_call_id: None
+    # No Modal app was created for a skipped job.
+    modal_app_name: None
+    # Existing model's run name, when resolved during preflight.
+    run_name: str | None
+    # Optional suffix that would have been used for this run.
+    run_name_suffix: str | None
+    # GPU requested for the skipped job.
+    gpu: str
+    # Modal environment selected for the skipped job.
+    environment: str
+    # Skipped jobs are never launched detached.
+    detached: Literal[False]
+    # Concurrency limit requested for the launch batch.
+    max_parallel_runs: int
+    # Discriminator identifying a skipped job.
+    skipped: Literal[True]
+
+
+class LaunchedTrainingJob(TypedDict):
+    """Metadata returned for a training invocation launched on Modal."""
+
+    # Position of this requested model in the launch batch.
+    job_index: int
+    # Modal call identifier for the remote invocation.
+    modal_call_id: str
+    # Name of the Modal app containing the invocation.
+    modal_app_name: str
+    # Optional suffix applied to the training run name.
+    run_name_suffix: str | None
+    # GPU requested for the remote training job.
+    gpu: str
+    # Modal environment used for the remote invocation.
+    environment: str
+    # Launched jobs run detached from the local process.
+    detached: Literal[True]
+    # Concurrency limit requested for the launch batch.
+    max_parallel_runs: int
+
+
+TrainingJob = SkippedTrainingJob | LaunchedTrainingJob
+
+
+class TrainingResult(TypedDict):
+    """Runtime environment details collected by the remote training task."""
+
+    # GPU type allocated to the training task.
+    gpu: str
+    # Modal environment in which the task executed.
+    environment: str
+    # Wall-clock duration of the training task in seconds.
+    elapsed_seconds: float
+    # Mounted path for the default shared dataset volume.
+    default_data_dir: str
+    # Mounted path for user-provided datasets.
+    user_data_dir: str
+    # Mounted path for model checkpoints and outputs.
+    model_dir: str
+
+
+def _print_launched_training_jobs(jobs: list[TrainingJob]) -> None:
+    launched_jobs = [job for job in jobs if job["detached"]]
     if launched_jobs:
         first_job = launched_jobs[0]
         print(
@@ -45,7 +111,7 @@ def _print_launched_training_jobs(jobs):
     else:
         print("No Modal training jobs launched; all requested models already exist.")
     for job in jobs:
-        if job.get("skipped"):
+        if not job["detached"]:
             print(
                 f"  job {job['job_index']}: skipped existing model "
                 f"{job['run_name']!r}"
@@ -99,7 +165,7 @@ def _run_training(
     config: "TrainConfig",
     requested_gpu: str,
     requested_environment: str,
-):
+) -> TrainingResult:
     from train import TrainConfig, train
 
     if not isinstance(config, TrainConfig):
@@ -136,7 +202,7 @@ def launch_training_jobs(
     gpu: str = DEFAULT_MODAL_GPU,
     environment_name: str = MODAL_ENVIRONMENT,
     max_parallel_runs: int | None = None,
-):
+) -> list[TrainingJob]:
     assert isinstance(
         configs, list
     ), "launch_training_jobs expects a list[TrainConfig]; use [config] for one job."
@@ -149,8 +215,8 @@ def launch_training_jobs(
             f"max_parallel_runs must be positive, got {max_parallel_runs}."
         )
 
-    jobs = []
-    pending_configs = []
+    jobs: list[TrainingJob] = []
+    pending_configs: list[tuple[int, TrainConfig]] = []
     for job_index, config in enumerate(configs):
         exists, run_name = _completed_model_exists(config)
         if exists:

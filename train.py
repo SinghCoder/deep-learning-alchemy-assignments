@@ -4,18 +4,23 @@ import time
 from uuid import uuid4
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import Callable, Iterator, Literal, Mapping, Protocol, Sequence, TypedDict, cast
 
 import torch
 from torch.nn import DataParallel
+from torch.optim.lr_scheduler import _LRScheduler
 from torch.nn import functional as F
 
 from checkpointing import (
+    ExtraCheckpointState,
+    TrainingCheckpoint,
     TrainingCheckpointer,
     normalize_checkpoint_steps,
     restore_rng_state,
 )
 from data import (
     DEFAULT_DATA_SEED,
+    PreprocessedTokenDataset,
     TokenDatasetConfig,
     dclm_train_dataset,
     dclm_val_dataset,
@@ -29,6 +34,7 @@ from metric_logging import (
     LoggerContext,
     LoggerManager,
     MetricLogger,
+    MetricValue,
 )
 from model_config import (
     LMConfig,
@@ -37,10 +43,12 @@ from model_config import (
     validate_precision,
 )
 from model_io import load_model, load_model_config, resolve_model_builder
+from json_types import JSONValue, JSONObject
 from modeling import AutoregressiveLM, initialize_model
 from optimizers import build_optimizer
 from module_rms_logging import log_module_rms
 from utils import (
+    LazyBatches,
     MODEL_DIR,
     WANDB_ENTITY,
     WANDB_PROJECT,
@@ -54,12 +62,49 @@ from utils import (
 )
 
 
+class EvalConfig(Protocol):
+    """Minimal evaluation settings accepted by the trainer."""
+
+    @property
+    # Numeric precision mode used during evaluation.
+    def precision(self) -> str: ...
+
+
+class BatchSource(Protocol):
+    """Sized, indexed batches usable for evaluation and permutation."""
+
+    def __len__(self) -> int: ...
+
+    def __getitem__(self, idx: int) -> torch.Tensor: ...
+
+    def __iter__(self) -> Iterator[torch.Tensor]: ...
+
+
+class WandbInitKwargs(TypedDict, total=False):
+    """Optional keyword arguments passed to `wandb.init`."""
+
+    # W&B workspace owner.
+    entity: str | None
+    # W&B project name.
+    project: str | None
+    # Human-readable run name.
+    name: str | None
+    # Parameters and metadata attached to the run.
+    config: JSONObject
+    # Searchable run labels.
+    tags: list[str]
+    # Stable run identifier for resume.
+    id: str
+    # Resume policy when an identifier is supplied.
+    resume: Literal["allow"]
+
+
 @dataclass(frozen=True)
 class TrainConfig:
     model_name: str = "d8"
     model_config: LMConfig | None = None
     model_builder: str | None = None
-    model_builder_kwargs: dict = field(default_factory=dict)
+    model_builder_kwargs: dict[str, JSONValue] = field(default_factory=dict)
     embedding_init_scale: float = 1.0
     run_name_suffix: str | None = None
     # Optional explicit name, shared by W&B and the checkpoint directory.
@@ -112,7 +157,7 @@ class TrainConfig:
     resume_from_checkpoint: bool = True
     latest_checkpoint_frequency: int | None = 1000
     keep_checkpoint_steps: tuple[int, ...] = field(default_factory=tuple)
-    torch_compile_mode: str = "reduce-overhead"
+    torch_compile_mode: str | None = "reduce-overhead"
     model_dir: str | Path = MODEL_DIR
     wandb_entity: str = WANDB_ENTITY
     wandb_project: str = WANDB_PROJECT
@@ -121,7 +166,7 @@ class TrainConfig:
     )
 
 
-def training_model_name(config):
+def training_model_name(config: TrainConfig) -> str:
     if config.init_checkpoint_path is not None:
         return load_model_config(config.init_checkpoint_path).name
     if config.model_config is not None:
@@ -129,7 +174,7 @@ def training_model_name(config):
     return config.model_name
 
 
-def format_duration(seconds):
+def format_duration(seconds: float) -> str:
     seconds = int(max(0.0, seconds))
     hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
@@ -140,7 +185,7 @@ def format_duration(seconds):
     return f"{seconds}s"
 
 
-def dataset_run_tags(config):
+def dataset_run_tags(config: TrainConfig) -> list[str]:
     if (
         config.train_dataset == dclm_train_dataset()
         and config.val_dataset == dclm_val_dataset()
@@ -154,11 +199,11 @@ def dataset_run_tags(config):
     return [f"train-{train_tag}", f"val-{val_tag}"]
 
 
-def configured_train_tokens(config):
+def configured_train_tokens(config: TrainConfig) -> int:
     return config.num_train_sequences * config.train_dataset.context_length
 
 
-def training_run_name(config):
+def training_run_name(config: TrainConfig) -> str:
     if config.run_name is not None:
         if not isinstance(config.run_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", config.run_name):
             raise ValueError("run_name must be a nonempty filename using letters, numbers, '.', '_' or '-'.")
@@ -235,7 +280,7 @@ def training_run_name(config):
     return run_name
 
 
-def build_model(config, device):
+def build_model(config: TrainConfig, device: torch.device | str) -> torch.nn.Module:
     if config.init_checkpoint_path is not None:
         print(f"Loading initial model from {config.init_checkpoint_path}")
         return load_model(
@@ -256,7 +301,7 @@ def build_model(config, device):
     seed_everything(config.model_seed)
     builder = resolve_model_builder(config.model_builder)
     if builder is None:
-        model = AutoregressiveLM(
+        model: torch.nn.Module = AutoregressiveLM(
             model_config,
             dtype=dtype,
             qk_norm=config.qk_norm,
@@ -276,7 +321,7 @@ def build_model(config, device):
     seed_everything(config.model_seed)
     initializer = getattr(model, "initialize_parameters", None)
     if initializer is None:
-        initialize_model(model)
+        initialize_model(cast(AutoregressiveLM, model))
     else:
         initializer()
     post_initialize = getattr(model, "post_initialize", None)
@@ -284,11 +329,13 @@ def build_model(config, device):
         post_initialize()
     if config.embedding_init_scale != 1.0:
         with torch.no_grad():
-            model.get_input_embeddings().weight.mul_(config.embedding_init_scale)
+            cast(AutoregressiveLM, model).get_input_embeddings().weight.mul_(
+                config.embedding_init_scale
+            )
     return model.to(device=device, dtype=dtype)
 
 
-def causal_lm_loss(logits, input_ids):
+def causal_lm_loss(logits: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
     """Mean next-token negative log-likelihood for causal language modeling."""
     shift_logits = logits[..., :-1, :].contiguous().float()
     shift_labels = input_ids[..., 1:].contiguous()
@@ -301,11 +348,11 @@ def causal_lm_loss(logits, input_ids):
 
 
 class CausalLMTrainingLoss(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model: torch.nn.Module) -> None:
         super().__init__()
         self.model = model
 
-    def forward(self, input_ids):
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         logits = self.model(input_ids=input_ids)
         loss = causal_lm_loss(logits, input_ids)
         aux_source = self.model.module if isinstance(self.model, DataParallel) else self.model
@@ -315,7 +362,12 @@ class CausalLMTrainingLoss(torch.nn.Module):
         return loss
 
 
-def evaluate(model, val_batches, config, device):
+def evaluate(
+    model: torch.nn.Module,
+    val_batches: BatchSource,
+    config: EvalConfig,
+    device: torch.device | str,
+) -> torch.Tensor:
     was_training = model.training
     model.eval()
     total_nll = 0.0
@@ -336,11 +388,11 @@ def evaluate(model, val_batches, config, device):
     return torch.tensor(total_nll / total_tokens)
 
 
-def _is_int(value):
+def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def validate_a3_fields(config):
+def validate_a3_fields(config: TrainConfig) -> None:
     if config.warmup_steps is not None and (
         not _is_int(config.warmup_steps) or config.warmup_steps < 0
     ):
@@ -385,23 +437,38 @@ def validate_a3_fields(config):
 class PermutedBatches:
     """Training batches in a fixed seeded order; micro-batches are permuted."""
 
-    def __init__(self, batches, seed):
+    def __init__(
+        self,
+        batches: BatchSource,
+        seed: int,
+    ) -> None:
         self.batches = batches
         generator = torch.Generator().manual_seed(seed)
         self.order = torch.randperm(len(batches), generator=generator).tolist()
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.batches)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int) -> torch.Tensor:
         return self.batches[self.order[idx]]
 
+    def __iter__(self) -> Iterator[torch.Tensor]:
+        for idx in range(len(self)):
+            yield self[idx]
 
-def fork_checkpoint_path(config):
+
+def fork_checkpoint_path(config: TrainConfig) -> Path:
+    assert config.fork_from_run is not None
+    assert config.fork_from_step is not None
     return Path(config.model_dir) / config.fork_from_run / f"step_{config.fork_from_step}.pt"
 
 
-def restore_fork(config, model, optimizer, scheduler):
+def restore_fork(
+    config: TrainConfig,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: _LRScheduler,
+) -> tuple[int, TrainingCheckpoint]:
     """Load model and optimizer state from another run, keeping this config's hyperparameters."""
     path = fork_checkpoint_path(config)
     if not path.is_file():
@@ -429,8 +496,13 @@ def restore_fork(config, model, optimizer, scheduler):
 class ParameterEMA:
     """FP32 parameter averages, used only for evaluation."""
 
-    def __init__(self, params, decays, state=None):
-        self.params = params
+    def __init__(
+        self,
+        params: Sequence[torch.nn.Parameter],
+        decays: Sequence[float],
+        state: Mapping[str, Sequence[torch.Tensor]] | None = None,
+    ) -> None:
+        self.params: list[torch.Tensor] = list(params)
         self.decays = decays
         device = params[0].device
         if state is None:
@@ -443,16 +515,22 @@ class ParameterEMA:
             }
 
     @torch.no_grad()
-    def update(self):
+    def update(self) -> None:
         current = [p.detach().float() for p in self.params]
         for decay, values in self.averages.items():
             torch._foreach_lerp_(values, current, 1.0 - decay)
 
-    def state_dict(self):
+    def state_dict(self) -> dict[str, list[torch.Tensor]]:
         return {f"{decay:g}": values for decay, values in self.averages.items()}
 
     @torch.no_grad()
-    def evaluate(self, model, batches, config, device):
+    def evaluate(
+        self,
+        model: torch.nn.Module,
+        batches: BatchSource,
+        config: EvalConfig,
+        device: torch.device | str,
+    ) -> dict[float, float]:
         original = [p.detach().clone() for p in self.params]
         losses = {}
         try:
@@ -464,7 +542,7 @@ class ParameterEMA:
         return losses
 
 
-def checked_train_config(config):
+def checked_train_config(config: TrainConfig) -> TrainConfig:
     if not isinstance(config, TrainConfig):
         raise TypeError(f"config must be a TrainConfig, got {type(config).__name__}.")
     validate_precision(config.precision)
@@ -544,7 +622,9 @@ def checked_train_config(config):
     return config
 
 
-def load_train_and_val_datasets(config):
+def load_train_and_val_datasets(
+    config: TrainConfig,
+) -> tuple[PreprocessedTokenDataset, dict[str, PreprocessedTokenDataset]]:
     train_dataset = load_token_dataset(
         config.train_dataset,
         role="train",
@@ -558,7 +638,9 @@ def load_train_and_val_datasets(config):
     return train_dataset, {"val": val_dataset}
 
 
-def select_train_sequences(train_dataset, config):
+def select_train_sequences(
+    train_dataset: PreprocessedTokenDataset, config: TrainConfig
+) -> PreprocessedTokenDataset:
     available_train_sequences = len(train_dataset)
     if available_train_sequences <= 0:
         raise ValueError("Cannot train on an empty dataset.")
@@ -572,7 +654,7 @@ def select_train_sequences(train_dataset, config):
     return train_dataset.select(range(num_train_sequences))
 
 
-def train(config):
+def train(config: TrainConfig) -> torch.nn.Module:
     train_start_time = time.perf_counter()
     config = checked_train_config(config)
     configure_deterministic_training(config.deterministic)
@@ -643,7 +725,9 @@ def train(config):
     )
 
     micro_batch_size = config.batch_size // config.num_micro_batches
-    train_batches = create_batches(train_dataset, micro_batch_size)
+    train_batches: BatchSource = create_batches(
+        train_dataset, micro_batch_size
+    )
     if config.batch_order_seed is not None:
         train_batches = PermutedBatches(train_batches, config.batch_order_seed)
 
@@ -676,15 +760,18 @@ def train(config):
         lr_schedule=config.lr_schedule,
         warmup_steps=warmup_steps,
         total_steps=total_steps,
-        **({"min_lr_ratio": config.min_lr_ratio} if config.min_lr_ratio else {}),
-        **({"lr_dip": config.lr_dip} if config.lr_dip is not None else {}),
+        min_lr_ratio=config.min_lr_ratio,
+        lr_dip=config.lr_dip,
     )
     config_metadata = asdict(replace(config, metric_loggers=()))
     config_metadata["metric_loggers"] = metric_loggers.describe()
-    run_config = {
+    run_config: JSONObject = {
         **config_metadata,
-        "model_name": base_model.config.name,
-        "model_config": base_model.config.to_dict(),
+        "model_name": cast(LMConfig, getattr(base_model, "config")).name,
+        "model_config": cast(
+            dict[str, JSONValue],
+            cast(LMConfig, getattr(base_model, "config")).to_dict(),
+        ),
         "batch_size": config.batch_size,
         "num_epochs": float(config.num_epochs),
         "optim_lr": config.learning_rate,
@@ -733,11 +820,14 @@ def train(config):
                 raise ValueError("Cannot resume: the checkpoint has no matching EMA state.")
         ema = ParameterEMA(list(base_model.parameters()), config.ema_decays, ema_state)
 
-    training_loss = CausalLMTrainingLoss(model)
+    training_loss: Callable[[torch.Tensor], torch.Tensor] = CausalLMTrainingLoss(model)
     if torch_compile_enabled:
         assert num_cuda_devices == 1
         print(f"Compiling training loss with torch.compile(mode={torch_compile_mode!r})")
-        training_loss = torch.compile(training_loss, mode=torch_compile_mode)
+        training_loss = cast(
+            Callable[[torch.Tensor], torch.Tensor],
+            torch.compile(training_loss, mode=torch_compile_mode),
+        )
 
     wandb_run_id = checkpointer.wandb_run_id()
 
@@ -751,7 +841,7 @@ def train(config):
                 wandb_entity=config.wandb_entity,
                 wandb_project=config.wandb_project,
             )
-        wandb_kwargs = {
+        wandb_kwargs: WandbInitKwargs = {
             "entity": config.wandb_entity,
             "project": config.wandb_project,
             "name": run_name,
@@ -848,6 +938,7 @@ def train(config):
                 is_eval_step = (step + 1) % eval_steps == 0 or step == end_step - 1
                 current_loss = None
                 if config.wandb_online or is_eval_step:
+                    assert current_loss_tensor is not None
                     current_loss = current_loss_tensor.item()
 
                 if config.wandb_online:
@@ -880,7 +971,7 @@ def train(config):
                 optimizer.zero_grad()
 
                 if is_eval_step:
-                    stats = {}
+                    stats: dict[str, MetricValue] = {}
                     elapsed_seconds = time.perf_counter() - training_loop_start_time
                     steps_this_run = completed_steps - start_step
                     steps_per_second = steps_this_run / max(elapsed_seconds, 1e-12)
@@ -930,6 +1021,9 @@ def train(config):
                     if config.wandb_online:
                         wandb.log({"optimizer_step": step, **stats})
 
+                checkpoint_extra: ExtraCheckpointState | None = None
+                if ema is not None:
+                    checkpoint_extra = {"ema_state": ema.state_dict()}
                 checkpoint_saved = checkpointer.maybe_save_training_checkpoint(
                     completed_steps=completed_steps,
                     total_steps=end_step,
@@ -937,7 +1031,7 @@ def train(config):
                     optimizer=optimizer,
                     wandb_run_id=wandb_run_id,
                     force=interrupt_state.stop_requested,
-                    extra_state=None if ema is None else {"ema_state": ema.state_dict()},
+                    extra_state=checkpoint_extra,
                 )
                 if first_step_seconds is None:
                     first_step_seconds = time.perf_counter() - step_start_time
@@ -984,6 +1078,7 @@ def train(config):
         f"total={timing_stats['timing/total_seconds']:.2f}s"
     )
     if config.wandb_online:
+        assert wandb.run is not None
         wandb.run.summary.update(timing_stats)
 
     if config.wandb_online:

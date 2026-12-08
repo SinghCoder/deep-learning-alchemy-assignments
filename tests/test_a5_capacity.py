@@ -1,17 +1,20 @@
 """Dataset-free correctness checks for the released mechanisms."""
+from __future__ import annotations
 import math
 import hashlib
 import gzip
 import json
 import tempfile
 import unittest
+from typing import cast, Protocol
 from copy import deepcopy
 from pathlib import Path
 import torch
 from torch.nn import functional as F
 from modeling import AutoregressiveLM,initialize_model
 from model_config import LMConfig
-from experiments.a5_capacity.p1_depth_width import grid,parameters,training_flops,architecture,EXTREMES
+from json_types import JSONValue
+from experiments.a5_capacity.p1_depth_width import CheckpointReference, grid,parameters,training_flops,architecture,EXTREMES
 from experiments.a5_capacity.p2_readout import HeadLM
 from experiments.a5_capacity.p2_readout import CPLM
 from experiments.a5_capacity.p3_moe import RouterMLP
@@ -21,24 +24,41 @@ from experiments.a5_capacity.diagnostics import router_metrics,gradient_energy,s
 torch.set_num_threads(2)
 
 
-def tiny(depth=2):
+def tiny(depth: int = 2) -> LMConfig:
     return LMConfig('tiny',32,8,16,32,depth,2,2,head_dim=8)
 
 
+class LoopMLP(Protocol):
+    """MLP projection inspected when verifying tied loop weights."""
+
+    # The up projection is the parameter tensor checked for sharing.
+    up_proj: torch.nn.Linear
+
+
+class LoopLayer(Protocol):
+    """Minimal loop-layer surface needed by weight-sharing assertions."""
+
+    # Each repeated block exposes its feed-forward module here.
+    mlp: LoopMLP
+
+
 class Algorithms(unittest.TestCase):
-    def test_raw_reference_checkpoint(self):
+    def test_raw_reference_checkpoint(self) -> None:
         from experiments.a5_capacity.p1_depth_width import load_model
         cfg=tiny();model=AutoregressiveLM(cfg).eval();initialize_model(model)
         x=torch.randint(cfg.vocab_size,(1,8))
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'model.pt';torch.save(model.state_dict(),path)
-            row=dict(architecture=cfg.to_dict(),checkpoint=path.name,
-                     sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-            restored=load_model(row,root=folder,device='cpu')
+            row: CheckpointReference = dict(
+                architecture=cast(dict[str, JSONValue], cfg.to_dict()),
+                checkpoint=path.name,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+            restored=load_model(row,root=Path(folder),device='cpu')
             torch.testing.assert_close(model(x),restored(x),rtol=0,atol=0)
             del restored  # Release mmap storage before deleting files on NFS.
 
-    def test_local_reference_manifest_and_history(self):
+    def test_local_reference_manifest_and_history(self) -> None:
         from experiments.a5_capacity.p1_depth_width import best, runs, load_history, manifest
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
@@ -53,7 +73,7 @@ class Algorithms(unittest.TestCase):
             self.assertEqual(best(root=root)['cell_id'],'1')
             self.assertEqual(load_history(root=root),[dict(step=1,val_loss=4.)])
 
-    def test_native_checkpoint_builder_paths(self):
+    def test_native_checkpoint_builder_paths(self) -> None:
         from experiments.a5_capacity.sweeps import VARIANTS, config
         from train import build_model
         from model_io import save_model, load_model
@@ -71,20 +91,23 @@ class Algorithms(unittest.TestCase):
                 torch.testing.assert_close(actual,expected,rtol=0,atol=0)
                 del restored
 
-    def test_shape_accounting(self):
+    def test_shape_accounting(self) -> None:
         for cfg in grid()+[architecture(*shape) for shape in EXTREMES.values()]:
             with torch.device('meta'):model=AutoregressiveLM(cfg)
             self.assertEqual(sum(p.numel() for p in model.parameters()),parameters(cfg))
 
-    def test_router_metrics(self):
+    def test_router_metrics(self) -> None:
         s=router_metrics(torch.full((4,4),.25),torch.arange(4)[:,None])
-        self.assertEqual(s['load_cv'],0);self.assertAlmostEqual(s['entropy'],1)
+        self.assertEqual(s['load_cv'],0)
+        assert s['entropy'] is not None
+        self.assertAlmostEqual(s['entropy'],1)
         self.assertEqual(s['mean_max_probability'],.25)
         s=router_metrics(torch.tensor([[1.,0,0,0]]).repeat(4,1),torch.zeros(4,1,dtype=torch.long))
         self.assertAlmostEqual(s['load_cv'],math.sqrt(3),places=6)
+        assert s['entropy'] is not None and s['mean_max_probability'] is not None
         self.assertEqual(s['entropy'],0);self.assertEqual(s['mean_max_probability'],1)
 
-    def test_packed_experts_outputs_and_gradients(self):
+    def test_packed_experts_outputs_and_gradients(self) -> None:
         for skew in (False,True):
             for k in (1,2,4):
                 m=RouterMLP(tiny(),top_k=k,balance=0.).eval()
@@ -107,18 +130,19 @@ class Algorithms(unittest.TestCase):
                 for a,b in zip(m.parameters(),reference.parameters()):
                     if a.grad is not None:torch.testing.assert_close(a.grad,b.grad,rtol=2e-4,atol=2e-4)
 
-    def test_quantile_accumulation_and_eval(self):
+    def test_quantile_accumulation_and_eval(self) -> None:
         a=RouterMLP(tiny(),quantile=True,balance=0.)
         b=deepcopy(a);x=torch.randn(4,8,16)
         a(x);b(x[:1]);b(x[1:])
         a.finish_step();b.finish_step()
+        assert a.bias is not None and b.bias is not None
         torch.testing.assert_close(a.bias,b.bias,rtol=0,atol=0)
         a.eval();bias=a.bias.clone()
         y=a(x);changed=x.clone();changed[:,-2:]*=10
         torch.testing.assert_close(y[:,:-2],a(changed)[:,:-2])
         a.finish_step();torch.testing.assert_close(a.bias,bias)
 
-    def test_unit_weights_and_frozen_norm(self):
+    def test_unit_weights_and_frozen_norm(self) -> None:
         m=RouterMLP(tiny(),unit=True,balance=0.)
         m(torch.randn(2,8,16)).sum().backward()
         self.assertIsNone(m.router.weight.grad)
@@ -126,7 +150,7 @@ class Algorithms(unittest.TestCase):
         self.assertFalse(m.router.weight.requires_grad)
         self.assertTrue(m.norm.weight.requires_grad)
 
-    def test_heads_and_cplm(self):
+    def test_heads_and_cplm(self) -> None:
         x=torch.randint(32,(2,8))
         for method in ('softmax','sigsoftmax','mos'):
             model=HeadLM(tiny(),rank=4,method=method).eval()
@@ -144,7 +168,7 @@ class Algorithms(unittest.TestCase):
             F.cross_entropy(y[:,:-1].flatten(0,1),x[:,1:].flatten()).backward()
             self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters()))
 
-    def test_loop_gradients_and_causality(self):
+    def test_loop_gradients_and_causality(self) -> None:
         x=torch.randint(32,(2,8))
         for passes in (1,2,3,6):
             model=LoopLM(tiny(8),passes=passes,boundary_norm=True,recall=.1)
@@ -155,14 +179,14 @@ class Algorithms(unittest.TestCase):
             self.assertEqual(len(rows),passes+2)
             self.assertTrue(all(s['gradient_rms']>0 for s in rows))
 
-    def test_one_pass_matches_native_d8(self):
+    def test_one_pass_matches_native_d8(self) -> None:
         cfg=tiny(8);x=torch.randint(32,(2,8))
         torch.manual_seed(42);native=AutoregressiveLM(cfg);initialize_model(native)
         torch.manual_seed(42);loop=LoopLM(cfg,passes=1);initialize_model(loop)
         torch.testing.assert_close(native(x),loop(x),rtol=0,atol=0)
 
-    def test_one_block_ladder_and_noninvasive_signals(self):
-        cfg=tiny(8);x=torch.randint(32,(2,8));initial=None;count=None
+    def test_one_block_ladder_and_noninvasive_signals(self) -> None:
+        cfg=tiny(8);x=torch.randint(32,(2,8));initial: dict[str, torch.Tensor] | None = None;count: int | None = None
         for passes in (1,2,3,4,6,18,20):
             torch.manual_seed(42)
             model=LoopLM(cfg,passes=passes,core_size=1,boundary_norm=True,recall=1.)
@@ -177,20 +201,21 @@ class Algorithms(unittest.TestCase):
                     torch.testing.assert_close(value,initial[key],rtol=0,atol=0)
             initial=deepcopy(core.state_dict());count=n
             model(x).square().mean().backward()
-            before=[p.grad.clone() for p in model.parameters()]
+            assert all(p.grad is not None for p in model.parameters())
+            before=[p.grad.clone() for p in model.parameters() if p.grad is not None]
             with torch.no_grad():rows=signal_profile(model,x)
             self.assertEqual(len(rows),passes+2)
             self.assertTrue(model.training)
             self.assertTrue(all(math.isfinite(s['gradient_rms']) for s in rows))
             for p,g in zip(model.parameters(),before):
                 torch.testing.assert_close(p.grad,g,rtol=0,atol=0)
-            model.eval();model.eval_passes=3
+            model.eval();setattr(model, 'eval_passes', 3)
             self.assertEqual(len(signal_profile(model,x)),5)
             self.assertEqual(model.executed_depth,5)
             self.assertEqual(sum(p.numel() for p in model.parameters()),count)
             self.assertGreater(training_flops(cfg,depth=22),training_flops(cfg))
 
-    def test_boundary_formula_includes_final_recall(self):
+    def test_boundary_formula_includes_final_recall(self) -> None:
         model=LoopLM(tiny(8),passes=2,core_size=1,boundary_norm=True,recall=1.).eval()
         initialize_model(model);x=torch.randint(32,(2,8))
         h=model.model.embed_tokens(x);rope=model.model.rotary_emb(h,torch.arange(8)[None])
@@ -201,7 +226,7 @@ class Algorithms(unittest.TestCase):
         expected=model.lm_head(model.model.norm(model.model.layers[-1](h,rope)))
         torch.testing.assert_close(model(x),expected,rtol=2e-5,atol=2e-5)
 
-    def test_untying_preserves_function_and_splits_parameters(self):
+    def test_untying_preserves_function_and_splits_parameters(self) -> None:
         x=torch.randint(32,(2,8))
         for norm,recall in [(False,0.),(True,1.)]:
             model=LoopLM(tiny(8),passes=6,boundary_norm=norm,recall=recall).eval()
@@ -219,7 +244,7 @@ class Algorithms(unittest.TestCase):
             self.assertEqual(sum(p.numel() for p in model.parameters()),n)
             torch.testing.assert_close(model(x),before,rtol=1e-5,atol=1e-5)
 
-    def test_tying_mean_and_first(self):
+    def test_tying_mean_and_first(self) -> None:
         model=LoopLM(tiny(8),passes=3,tied=False)
         initialize_model(model)
         for merge in ('mean','first'):
@@ -231,21 +256,22 @@ class Algorithms(unittest.TestCase):
                 expected.append(torch.stack(values).mean(0) if merge=='mean' else values[0])
             m.set_sharing(True,merge)
             for j in range(2):
-                torch.testing.assert_close(m.model.layers[1+j].mlp.up_proj.weight,expected[j])
-                self.assertIs(m.model.layers[1+j],m.model.layers[3+j])
+                layers = cast(list[LoopLayer], list(m.model.layers))
+                torch.testing.assert_close(layers[1+j].mlp.up_proj.weight,expected[j])
+                self.assertIs(layers[1+j],layers[3+j])
 
-    def test_switch_optimizer_and_resume(self):
+    def test_switch_optimizer_and_resume(self) -> None:
         from optimizers import build_optimizer
         from lr_schedules import build_scheduler
         x=torch.randint(32,(2,8))
-        def setup(tied,target):
+        def setup(tied: bool, target: str) -> tuple[LoopLM, torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
             m=LoopLM(tiny(8),passes=6,tied=tied,switch_step=2,switch_to=target)
             initialize_model(m)
             o=build_optimizer(m,'adamw',.003,.1,.9,.95)
             m.attach_optimizer(o)
             s=build_scheduler(o,lr_schedule='linear',warmup_steps=0,total_steps=5)
             return m,o,s
-        def step(m,o,s):
+        def step(m: LoopLM, o: torch.optim.Optimizer, s: torch.optim.lr_scheduler.LRScheduler) -> None:
             F.cross_entropy(m(x)[:,:-1].flatten(0,1),x[:,1:].flatten()).backward()
             o.step();s.step();o.zero_grad()
         for tied,target in [(True,'unique'),(False,'loop'),(True,'reset'),(False,'reset')]:
@@ -270,10 +296,11 @@ class Algorithms(unittest.TestCase):
                 torch.testing.assert_close(a(x),reference(x),rtol=0,atol=0)
                 self.assertEqual(c.get_last_lr(),rs.get_last_lr())
 
-    def test_current_presets_are_isolated(self):
+    def test_current_presets_are_isolated(self) -> None:
         from experiments.a5_capacity.sweeps import config
-        for name,options in [('moe-norm',dict(norm=True)),('moe-noisy',dict(noise=.05)),
-                             ('moe-cloned',dict(clone=True)),('moe-quantile',dict(quantile=True))]:
+        presets: list[tuple[str, dict[str, bool | float]]] = [('moe-norm',dict(norm=True)),('moe-noisy',dict(noise=.05)),
+                             ('moe-cloned',dict(clone=True)),('moe-quantile',dict(quantile=True))]
+        for name,options in presets:
             self.assertEqual(config(name).model_builder_kwargs['router'],dict(options,balance=0.))
         for rank in (32,64,128,256):
             for method in ('softmax','mos','sigsoftmax','cplm'):
@@ -282,11 +309,12 @@ class Algorithms(unittest.TestCase):
             self.assertNotIn('rank',config(name).model_builder_kwargs)
         self.assertEqual(config('loop-1block-r18').model_builder_kwargs,dict(passes=18,core_size=1))
 
-    def test_projection_energy(self):
+    def test_projection_energy(self) -> None:
         weight=torch.eye(8)[:,:3]
         out=gradient_energy(torch.zeros(2,8),torch.tensor([0,1]),weight)
         g=torch.full((2,8),.125);g[0,0]-=1;g[1,1]-=1
         expected=g[:,3:].square().sum()/g.square().sum()
+        assert out['suppressed_fraction'] is not None
         self.assertAlmostEqual(out['suppressed_fraction'],float(expected),places=6)
         logits=torch.randn(5,8);weight=torch.randn(8,3);targets=torch.arange(5)
         plain=gradient_energy(logits,targets,weight)

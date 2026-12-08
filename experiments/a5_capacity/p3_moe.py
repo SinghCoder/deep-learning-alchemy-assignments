@@ -4,12 +4,28 @@ Balanced batches use three batched matrix products. Skewed batches use only
 nonempty experts, avoiding 4x padding at router collapse. No token is dropped.
 """
 import torch
+from typing_extensions import TypedDict, Unpack
 from torch import nn
 from torch.nn import functional as F
+from model_config import LMConfig
 from modeling import AutoregressiveLM, LlamaRMSNorm
+from ._types import ModelOptions, RouterMetrics
 
 
-def swiglu(x, gate, up, down):
+class RouterOptions(TypedDict, total=False):
+    """Optional routing controls accepted by RouterMLP."""
+    routing: str  # Learned, frozen, or random expert selection.
+    norm: bool  # Normalize hidden states before routing.
+    noise: float  # Training-only Gaussian router noise scale.
+    clone: bool  # Initialize experts from identical weights.
+    unit: bool  # Use unit routing weights.
+    balance: float  # Auxiliary expert-load loss scale.
+    quantile: bool  # Update router bias from lagged quantiles.
+    top_k: int  # Number of experts selected per token.
+
+
+def swiglu(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor,
+           down: torch.Tensor) -> torch.Tensor:
     return (F.silu(x @ gate)*(x @ up)) @ down
 
 
@@ -17,7 +33,7 @@ _compiled_swiglu = None
 
 
 class Experts(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config: LMConfig) -> None:
         super().__init__()
         d, i = config.hidden_size, config.intermediate_size
         self.gate = nn.Parameter(torch.empty(4, d, i))
@@ -25,14 +41,14 @@ class Experts(nn.Module):
         self.down = nn.Parameter(torch.empty(4, i, d))
         self.reset_parameters()
 
-    def reset_parameters(self, clone=False):
+    def reset_parameters(self, clone: bool = False) -> None:
         for p in (self.gate, self.up, self.down):
             std = p.shape[-2]**-.5
             nn.init.trunc_normal_(p, std=std, a=-3*std, b=3*std)
             if clone:
                 with torch.no_grad():p[1:].copy_(p[:1].expand_as(p[1:]))
 
-    def compute(self, x, expert=None):
+    def compute(self, x: torch.Tensor, expert: int | None = None) -> torch.Tensor:
         global _compiled_swiglu
         fn = swiglu
         if x.is_cuda:
@@ -44,8 +60,12 @@ class Experts(nn.Module):
 
 
 class RouterMLP(nn.Module):
-    def __init__(self, config, *, routing='learned', norm=False, noise=0., clone=False,
-                 unit=False, balance=0., quantile=False, top_k=1):
+    bias: torch.Tensor  # Lagged per-expert routing correction.
+    pending: list[torch.Tensor]  # Microbatch residuals for the next correction.
+
+    def __init__(self, config: LMConfig, *, routing: str = 'learned', norm: bool = False,
+                 noise: float = 0., clone: bool = False, unit: bool = False,
+                 balance: float = 0., quantile: bool = False, top_k: int = 1) -> None:
         super().__init__()
         self.experts = Experts(config)
         self.router = nn.Linear(config.hidden_size, 4, bias=False)
@@ -55,10 +75,11 @@ class RouterMLP(nn.Module):
         if routing in ('random', 'frozen'):self.router.requires_grad_(False)
         self.register_buffer('bias', torch.zeros(4))
         self.pending = []
-        self.aux_loss = None
-        self.record, self.stats = False, {}
+        self.aux_loss: torch.Tensor | None = None  # Current batch's balance loss.
+        self.record: bool = False  # Whether to collect routing diagnostics.
+        self.stats: RouterMetrics = {}  # Most recently collected router metrics.
 
-    def forward(self, hidden):
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         x = hidden.flatten(0, 1)
         logits = self.router(self.norm(x)).float()
         if self.training and self.noise:logits = logits + self.noise*torch.randn_like(logits)
@@ -93,7 +114,7 @@ class RouterMLP(nn.Module):
         return out.reshape_as(hidden)
 
     @torch.no_grad()
-    def finish_step(self):
+    def finish_step(self) -> None:
         if self.pending:
             # Quantile threshold over all accumulation microbatches, for NEXT step.
             residual = torch.cat(self.pending)
@@ -104,17 +125,18 @@ class RouterMLP(nn.Module):
 
 
 class MoELM(AutoregressiveLM):
-    def __init__(self, config, *, router=None, **kwargs):
+    def __init__(self, config: LMConfig, *, router: RouterOptions | None = None,
+                 **kwargs: Unpack[ModelOptions]) -> None:
         super().__init__(config, **kwargs)
         for block in self.model.layers:block.mlp = RouterMLP(config, **(router or {}))
 
-    def post_initialize(self):
+    def post_initialize(self) -> None:
         for block in self.model.layers:block.mlp.experts.reset_parameters(block.mlp.clone)
 
-    def auxiliary_loss(self):
+    def auxiliary_loss(self) -> torch.Tensor | int:
         return sum(block.mlp.aux_loss for block in self.model.layers if block.mlp.aux_loss is not None)
 
-    def finish_step(self):
+    def finish_step(self) -> None:
         for block in self.model.layers:block.mlp.finish_step()
 
 

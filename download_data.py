@@ -6,6 +6,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import cast
 
 from data import (
     DEFAULT_DATA_REPO_ID,
@@ -13,17 +14,18 @@ from data import (
     MANIFEST_FILE,
     default_dataset_root,
 )
+from json_types import JSONObject, JSONValue
 
 
 CHUNK_BYTES = 8 * 1024 * 1024
 
 
-def hf_file_url(repo_id, revision, filename):
+def hf_file_url(repo_id: str, revision: str, filename: str) -> str:
     quoted_file = urllib.parse.quote(filename)
     return f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{quoted_file}"
 
 
-def _format_bytes(num_bytes):
+def _format_bytes(num_bytes: int) -> str:
     num_bytes = int(num_bytes)
     for scale, suffix in [
         (1024**3, "GiB"),
@@ -35,7 +37,7 @@ def _format_bytes(num_bytes):
     return f"{num_bytes} bytes"
 
 
-def _file_sha256(path):
+def _file_sha256(path: str | Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as f:
         for chunk in iter(lambda: f.read(CHUNK_BYTES), b""):
@@ -43,7 +45,11 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
-def _existing_file_is_valid(path, expected_size=None, expected_sha256=None):
+def _existing_file_is_valid(
+    path: str | Path,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> bool:
     path = Path(path)
     if not path.exists():
         return False
@@ -54,7 +60,14 @@ def _existing_file_is_valid(path, expected_size=None, expected_sha256=None):
     return True
 
 
-def _download_file(url, path, *, expected_size=None, expected_sha256=None, force=False):
+def _download_file(
+    url: str,
+    path: str | Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+    force: bool = False,
+) -> None:
     path = Path(path)
     if not force and _existing_file_is_valid(path, expected_size, expected_sha256):
         print(f"Already present: {path}")
@@ -100,31 +113,47 @@ def _download_file(url, path, *, expected_size=None, expected_sha256=None, force
 
 
 def download_default_data(
-    output_dir=None,
+    output_dir: str | Path | None = None,
     *,
-    repo_id=DEFAULT_DATA_REPO_ID,
-    revision=DEFAULT_DATA_REVISION,
-    force=False,
-):
+    repo_id: str = DEFAULT_DATA_REPO_ID,
+    revision: str = DEFAULT_DATA_REVISION,
+    force: bool = False,
+) -> JSONObject:
     output_dir = Path(output_dir) if output_dir is not None else default_dataset_root()
     manifest_path = output_dir / MANIFEST_FILE
     manifest_url = hf_file_url(repo_id, revision, MANIFEST_FILE)
     _download_file(manifest_url, manifest_path, force=force)
 
-    manifest = json.loads(manifest_path.read_text())
-    files = manifest.get("files", [])
-    if not files:
+    raw_manifest: JSONValue = cast(JSONValue, json.loads(manifest_path.read_text()))
+    if not isinstance(raw_manifest, dict):
+        raise ValueError(f"{manifest_path} must contain a JSON object.")
+    manifest: JSONObject = raw_manifest
+    raw_files = manifest.get("files", [])
+    if not isinstance(raw_files, list) or not raw_files:
         raise ValueError(f"{manifest_path} does not list any files.")
 
-    for file_info in files:
-        filename = file_info["path"]
+    files: list[JSONValue] = []
+    for raw_file_info in raw_files:
+        if not isinstance(raw_file_info, dict):
+            raise ValueError(f"{manifest_path} contains an invalid file entry.")
+        file_info = raw_file_info
+        filename = file_info.get("path")
+        expected_size = file_info.get("size_bytes")
+        expected_sha256 = file_info.get("sha256")
+        if not isinstance(filename, str):
+            raise ValueError(f"{manifest_path} contains a file entry without a path.")
+        if expected_size is not None and not isinstance(expected_size, int):
+            raise ValueError(f"Invalid size_bytes for {filename!r} in {manifest_path}.")
+        if expected_sha256 is not None and not isinstance(expected_sha256, str):
+            raise ValueError(f"Invalid sha256 for {filename!r} in {manifest_path}.")
         _download_file(
             hf_file_url(repo_id, revision, filename),
             output_dir / filename,
-            expected_size=file_info.get("size_bytes"),
-            expected_sha256=file_info.get("sha256"),
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
             force=force,
         )
+        files.append(file_info)
 
     print(f"Data ready at {output_dir}")
     return {
@@ -135,7 +164,7 @@ def download_default_data(
     }
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Download Deep Learning Alchemy token data.")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--repo-id", default=DEFAULT_DATA_REPO_ID)

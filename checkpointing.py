@@ -1,25 +1,92 @@
+from __future__ import annotations
+
 import json
 import os
 import random
 import signal
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Generator, Iterable, Mapping
+from types import FrameType, TracebackType
+from typing import Any, TypeAlias, TypedDict, cast
+from typing_extensions import NotRequired
 
 import numpy as np
 import torch
 
 from lr_schedules import set_scheduler_to_completed_steps
+from json_types import JSONValue, JSONObject
 from model_io import TRAINING_CHECKPOINT_VERSION, load_model, save_model
 
 
 CHECKPOINT_VERSION = TRAINING_CHECKPOINT_VERSION
 
+class RngState(TypedDict, total=False):
+    """Random-generator snapshots needed to continue training deterministically."""
 
-def _to_cpu_snapshot(obj):
+    # Python's random module state tuple.
+    python: tuple[int, tuple[int, ...], float | None]
+    # NumPy's legacy global RNG state tuple.
+    numpy: tuple[str, np.ndarray[Any, np.dtype[np.uint32]], int, int, float]
+    # CPU torch generator state.
+    torch: torch.Tensor
+    # CUDA generator states, indexed by device order.
+    cuda: list[torch.Tensor]
+
+
+class TrainingCheckpoint(TypedDict):
+    """Serialized model and optimizer state required to resume training."""
+
+    # Schema version used to validate compatibility.
+    version: int
+    # Number of completed optimizer steps.
+    completed_steps: int
+    # Model parameters and buffers keyed by state-dict name.
+    model_state: dict[str, torch.Tensor]
+    # Optimizer-defined serialization payload.
+    optimizer_state: dict[str, Any]
+    # Available RNG snapshots at save time.
+    rng_state: RngState
+    # Optional experiment-tracking run identifier.
+    wandb_run_id: str | None
+    # User and run metadata associated with this checkpoint.
+    metadata: JSONObject
+    # Optional exponential-moving-average model weights.
+    ema_state: NotRequired[dict[str, list[torch.Tensor]]]
+
+
+# Backward-compatible name used by training entry points.
+CheckpointPayload: TypeAlias = TrainingCheckpoint
+
+
+class ExtraCheckpointState(TypedDict, total=False):
+    """Optional training-state extensions added to a checkpoint."""
+
+    # EMA parameter snapshots, grouped by model component.
+    ema_state: dict[str, list[torch.Tensor]]
+
+
+class RunState(TypedDict):
+    """Metadata stored separately for run discovery and tracking recovery."""
+
+    # Experiment-tracking run identifier, if tracking is disabled this run.
+    wandb_run_id: str | None
+    # Human-readable training run name.
+    run_name: str
+    # Tracking account or team name.
+    wandb_entity: str
+    # Tracking project name.
+    wandb_project: str
+    # JSON-compatible run configuration and metadata.
+    config: JSONObject
+
+
+def _to_cpu_snapshot(obj: Any) -> Any:
+    """Clone arbitrary nested optimizer state without changing its structure."""
     if torch.is_tensor(obj):
         return obj.detach().cpu().clone()
     if isinstance(obj, dict):
@@ -31,10 +98,13 @@ def _to_cpu_snapshot(obj):
     return obj
 
 
-def capture_rng_state():
-    state = {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
+def capture_rng_state() -> RngState:
+    state: RngState = {
+        "python": cast(tuple[int, tuple[int, ...], float | None], random.getstate()),
+        "numpy": cast(
+            tuple[str, np.ndarray[Any, np.dtype[np.uint32]], int, int, float],
+            np.random.get_state(),
+        ),
         "torch": torch.get_rng_state(),
     }
     if torch.cuda.is_available():
@@ -42,7 +112,7 @@ def capture_rng_state():
     return state
 
 
-def restore_rng_state(state):
+def restore_rng_state(state: RngState | None) -> None:
     if not state:
         return
     if "python" in state:
@@ -57,12 +127,20 @@ def restore_rng_state(state):
             torch.cuda.set_rng_state(device_state, device=device_idx)
 
 
-def _atomic_torch_save(payload, tmp_path, final_path):
+def _atomic_torch_save(
+    payload: TrainingCheckpoint,
+    tmp_path: str | Path,
+    final_path: str | Path,
+) -> None:
     torch.save(payload, tmp_path)
     os.replace(tmp_path, final_path)
 
 
-def _atomic_json_write(payload, tmp_path, final_path):
+def _atomic_json_write(
+    payload: RunState,
+    tmp_path: str | Path,
+    final_path: str | Path,
+) -> None:
     with open(tmp_path, "w") as f:
         json.dump(payload, f, indent=2, sort_keys=True)
         f.write("\n")
@@ -70,26 +148,26 @@ def _atomic_json_write(payload, tmp_path, final_path):
 
 
 class AsyncCheckpointManager:
-    def __init__(self, run_dir, enabled=True):
+    def __init__(self, run_dir: str | Path, enabled: bool = True) -> None:
         self.run_dir = Path(run_dir)
         self.enabled = enabled
         self.latest_path = self.run_dir / "latest.pt"
         self.run_state_path = self.run_dir / "run_state.json"
         self._executor = ThreadPoolExecutor(max_workers=1) if enabled else None
-        self._pending_future = None
+        self._pending_future: Future[None] | None = None
 
-    def close(self):
+    def close(self) -> None:
         self.wait()
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
 
-    def wait(self):
+    def wait(self) -> None:
         if self._pending_future is not None:
             self._pending_future.result()
             self._pending_future = None
 
-    def has_pending_write(self):
+    def has_pending_write(self) -> bool:
         if self._pending_future is None:
             return False
         if self._pending_future.done():
@@ -97,7 +175,7 @@ class AsyncCheckpointManager:
             return False
         return True
 
-    def cleanup_stale_temp_files(self):
+    def cleanup_stale_temp_files(self) -> None:
         if not self.run_dir.exists():
             return
         for path in self.run_dir.glob("*.tmp.*.pt"):
@@ -106,13 +184,22 @@ class AsyncCheckpointManager:
             except FileNotFoundError:
                 pass
 
-    def load_latest(self, max_attempts=5, sleep_seconds=2.0):
+    def load_latest(
+        self,
+        max_attempts: int = 5,
+        sleep_seconds: float = 2.0,
+    ) -> TrainingCheckpoint | None:
         if not self.enabled or not self.latest_path.exists():
             return None
         print(f"Loading latest training checkpoint from {self.latest_path}")
         for attempt in range(1, max_attempts + 1):
             try:
-                return torch.load(self.latest_path, map_location="cpu", weights_only=False)
+                payload = torch.load(
+                    self.latest_path,
+                    map_location="cpu",
+                    weights_only=False,
+                )
+                return cast(TrainingCheckpoint, payload)
             except (OSError, RuntimeError) as exc:
                 if attempt == max_attempts:
                     raise
@@ -121,19 +208,25 @@ class AsyncCheckpointManager:
                     f"{exc}. Retrying in {sleep_seconds}s."
                 )
                 time.sleep(sleep_seconds)
+        return None
 
-    def load_run_state(self):
+    def load_run_state(self) -> RunState:
         if not self.run_state_path.exists():
-            return {}
+            return cast(RunState, {})
         with open(self.run_state_path) as f:
-            return json.load(f)
+            return cast(RunState, json.load(f))
 
-    def write_run_state(self, state):
+    def write_run_state(self, state: RunState) -> None:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = self.run_dir / f"run_state.tmp.{os.getpid()}.{uuid.uuid4().hex}.json"
         _atomic_json_write(state, tmp_path, self.run_state_path)
 
-    def _save_async(self, payload, final_path, force=False):
+    def _save_async(
+        self,
+        payload: TrainingCheckpoint,
+        final_path: str | Path,
+        force: bool = False,
+    ) -> bool:
         if not self.enabled:
             return False
         final_path = Path(final_path)
@@ -156,7 +249,10 @@ class AsyncCheckpointManager:
             f"Saving async checkpoint for step {snapshot['completed_steps']} "
             f"to {final_path}"
         )
-        self._pending_future = self._executor.submit(
+        executor = self._executor
+        if executor is None:
+            return False
+        self._pending_future = executor.submit(
             _atomic_torch_save,
             snapshot,
             tmp_path,
@@ -164,13 +260,21 @@ class AsyncCheckpointManager:
         )
         return True
 
-    def save_latest_async(self, payload, force=False):
+    def save_latest_async(
+        self,
+        payload: TrainingCheckpoint,
+        force: bool = False,
+    ) -> bool:
         return self._save_async(payload, self.latest_path, force=force)
 
-    def step_checkpoint_path(self, completed_steps):
+    def step_checkpoint_path(self, completed_steps: int) -> Path:
         return self.run_dir / f"step_{completed_steps}.pt"
 
-    def save_step_async(self, payload, completed_steps):
+    def save_step_async(
+        self,
+        payload: TrainingCheckpoint,
+        completed_steps: int,
+    ) -> bool:
         return self._save_async(
             payload,
             self.step_checkpoint_path(completed_steps),
@@ -180,11 +284,15 @@ class AsyncCheckpointManager:
 
 @dataclass
 class InterruptState:
+    """Signal state captured while training handles an interrupt."""
+
+    # Whether a stop signal has been received.
     stop_requested: bool = False
+    # Signal number that requested stopping, if any.
     received_signal: int | None = None
 
 
-def normalize_checkpoint_steps(checkpoint_steps):
+def normalize_checkpoint_steps(checkpoint_steps: Iterable[object]) -> tuple[int, ...]:
     normalized = []
     seen = set()
     for step in checkpoint_steps:
@@ -204,14 +312,14 @@ def normalize_checkpoint_steps(checkpoint_steps):
 class TrainingCheckpointer:
     def __init__(
         self,
-        run_dir,
-        run_name,
-        save_model=True,
-        resume_from_checkpoint=True,
-        latest_checkpoint_frequency=1000,
-        keep_checkpoint_steps=(),
-        metadata=None,
-    ):
+        run_dir: str | Path,
+        run_name: str,
+        save_model: bool = True,
+        resume_from_checkpoint: bool = True,
+        latest_checkpoint_frequency: int | None = 1000,
+        keep_checkpoint_steps: Iterable[object] = (),
+        metadata: Mapping[str, JSONValue] | None = None,
+    ) -> None:
         self.run_dir = Path(run_dir)
         self.run_name = run_name
         self.save_model = save_model
@@ -227,13 +335,13 @@ class TrainingCheckpointer:
         )
         self.step_checkpoints_enabled = save_model and bool(self.keep_checkpoint_steps)
         self.enabled = self.latest_enabled or self.step_checkpoints_enabled
-        self.metadata = metadata or {}
+        self.metadata: JSONObject = dict(metadata or {})
         self.manager = AsyncCheckpointManager(self.run_dir, enabled=self.enabled)
-        self.latest_checkpoint = None
+        self.latest_checkpoint: TrainingCheckpoint | None = None
         self.manager.cleanup_stale_temp_files()
 
     @property
-    def mode(self):
+    def mode(self) -> str:
         if not self.enabled:
             return "disabled"
         kinds = []
@@ -244,23 +352,33 @@ class TrainingCheckpointer:
         return "async:" + "+".join(kinds)
 
     @property
-    def latest_path(self):
+    def latest_path(self) -> Path:
         return self.manager.latest_path
 
-    def __enter__(self):
+    def __enter__(self) -> TrainingCheckpointer:
         self.manager.cleanup_stale_temp_files()
         return self
 
-    def __exit__(self, _exc_type, _exc_value, _traceback):
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_value: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
         self.close()
 
-    def close(self):
+    def close(self) -> None:
         self.manager.close()
 
-    def set_metadata(self, metadata):
-        self.metadata = metadata
+    def set_metadata(self, metadata: Mapping[str, JSONValue]) -> None:
+        self.metadata = dict(metadata)
 
-    def load_completed_model_if_available(self, device, precision, force_run=False):
+    def load_completed_model_if_available(
+        self,
+        device: str | torch.device,
+        precision: str,
+        force_run: bool = False,
+    ) -> torch.nn.Module | None:
         if force_run or not self.save_model:
             return None
         try:
@@ -277,7 +395,13 @@ class TrainingCheckpointer:
             print(f"No model found at {self.run_dir}; training from scratch")
             return None
 
-    def restore_if_available(self, model, optimizer, scheduler, total_steps):
+    def restore_if_available(
+        self,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler._LRScheduler,
+        total_steps: int,
+    ) -> int:
         if not (self.resume_from_checkpoint and self.latest_enabled):
             return 0
 
@@ -306,7 +430,13 @@ class TrainingCheckpointer:
         print(f"Resuming training from completed step {start_step}/{total_steps}")
         return start_step
 
-    def _restore_training_state(self, model, optimizer, scheduler, checkpoint):
+    def _restore_training_state(
+        self,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler._LRScheduler,
+        checkpoint: TrainingCheckpoint,
+    ) -> int:
         version = checkpoint.get("version")
         if version != CHECKPOINT_VERSION:
             raise ValueError(f"Unsupported checkpoint version: {version}")
@@ -317,7 +447,7 @@ class TrainingCheckpointer:
         restore_rng_state(checkpoint.get("rng_state"))
         return completed_steps
 
-    def wandb_run_id(self):
+    def wandb_run_id(self) -> str | None:
         if self.latest_checkpoint is not None:
             wandb_run_id = self.latest_checkpoint.get("wandb_run_id")
             if wandb_run_id is not None:
@@ -326,7 +456,12 @@ class TrainingCheckpointer:
             return self.manager.load_run_state().get("wandb_run_id")
         return None
 
-    def write_wandb_run_state(self, wandb_run_id, wandb_entity, wandb_project):
+    def write_wandb_run_state(
+        self,
+        wandb_run_id: str | None,
+        wandb_entity: str,
+        wandb_project: str,
+    ) -> None:
         if not self.latest_enabled:
             return
         self.manager.write_run_state(
@@ -341,27 +476,29 @@ class TrainingCheckpointer:
 
     def maybe_save_training_checkpoint(
         self,
-        completed_steps,
-        total_steps,
-        model,
-        optimizer,
-        wandb_run_id=None,
-        force=False,
-        extra_state=None,
-    ):
+        completed_steps: int,
+        total_steps: int,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        wandb_run_id: str | None = None,
+        force: bool = False,
+        extra_state: ExtraCheckpointState | None = None,
+    ) -> bool:
         if not self.enabled:
             return False
         completed_training = completed_steps >= total_steps
-        should_save_latest = self.latest_enabled and (
-            completed_steps % self.latest_checkpoint_frequency == 0
-            or completed_training
-            or force
-        )
+        should_save_latest = False
+        if self.latest_enabled:
+            frequency = self.latest_checkpoint_frequency
+            assert frequency is not None
+            should_save_latest = (
+                completed_steps % frequency == 0 or completed_training or force
+            )
         should_save_step = completed_steps in self.keep_checkpoint_steps
         if not (should_save_latest or should_save_step):
             return False
 
-        payload = {
+        payload: TrainingCheckpoint = {
             "version": CHECKPOINT_VERSION,
             "completed_steps": completed_steps,
             "model_state": model.state_dict(),
@@ -381,7 +518,13 @@ class TrainingCheckpointer:
             saved = self.manager.save_step_async(payload, completed_steps) or saved
         return saved
 
-    def save_final_model(self, model, completed_training, last_completed_step, total_steps):
+    def save_final_model(
+        self,
+        model: torch.nn.Module,
+        completed_training: bool,
+        last_completed_step: int,
+        total_steps: int,
+    ) -> None:
         if self.save_model and completed_training:
             print(f"Saving model to {self.run_dir}")
             save_model(model, self.run_dir, metadata=self.metadata)
@@ -404,11 +547,11 @@ class TrainingCheckpointer:
 
     def report_interrupted(
         self,
-        interrupt_state,
-        completed_steps,
-        total_steps,
-        checkpoint_saved,
-    ):
+        interrupt_state: InterruptState,
+        completed_steps: int,
+        total_steps: int,
+        checkpoint_saved: bool,
+    ) -> None:
         if checkpoint_saved:
             print(
                 f"Received signal {interrupt_state.received_signal}; saved checkpoint "
@@ -422,10 +565,10 @@ class TrainingCheckpointer:
             )
 
     @contextmanager
-    def capture_interrupts(self):
+    def capture_interrupts(self) -> Generator[InterruptState, None, None]:
         state = InterruptState()
 
-        def request_stop(signum, _frame):
+        def request_stop(signum: int, _frame: FrameType | None) -> None:
             state.stop_requested = True
             state.received_signal = signum
 

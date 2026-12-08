@@ -1,14 +1,19 @@
 """AdamW and the course Hyperball update; SAM's two passes are in training.py."""
 
 import torch
+from collections.abc import Callable
+from typing import overload
+from torch import Tensor
+from torch.nn import Module
 from optimizers import build_optimizer
+from .common import Config
 
 # The same fallback-LR ratio used by the instructor's AdamH implementation.
 ADAM_LR_RATIO = 0.000656 / 0.00630
 
 
 class Hyperball(torch.optim.Optimizer):
-    def __init__(self, model, lr):
+    def __init__(self, model: Module, lr: float) -> None:
         matrices = {id(m.weight) for m in model.modules() if isinstance(m, torch.nn.Linear)}
         groups = [
             dict(
@@ -24,8 +29,14 @@ class Hyperball(torch.optim.Optimizer):
         ]
         super().__init__(groups, dict(betas=(0.9, 0.95), eps=1e-8))
 
+    @overload
+    def step(self, closure: None = None) -> None: ...
+
+    @overload
+    def step(self, closure: Callable[[], float]) -> float: ...
+
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:
         # Form Adam directions explicitly so projection occurs on each tensor.
         for g in self.param_groups:
             b1, b2 = g['betas']
@@ -47,9 +58,10 @@ class Hyperball(torch.optim.Optimizer):
                     p.copy_(candidate * radius / candidate.norm().clamp_min(1e-10))
                 else:
                     p.add_(direction, alpha=-g['lr'])
+        return closure() if closure is not None else None
 
 
-def build(model, config):
+def build(model: Module, config: Config) -> torch.optim.Optimizer:
     if config.optimizer == 'hyperball':
         if config.wd != 0:
             raise ValueError('Hyperball uses WD0; tune its LR independently.')

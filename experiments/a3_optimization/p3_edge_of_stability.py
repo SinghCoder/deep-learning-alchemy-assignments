@@ -6,6 +6,12 @@ Both helpers attach sharpness_logging.SharpnessLogger, which logs to W&B under
 logging/sharpness/*. Read the results back with experiments.a3_optimization.sharpness.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any, cast
+
 from metric_logging import AFTER_BACKWARD, MetricLogger
 from modal_train import launch_training_jobs
 from sharpness_logging import SharpnessLogger
@@ -16,7 +22,9 @@ EXPERIMENT_KEY = "a3-edge-of-stability"
 FRACTION = 0.32  # of an epoch: 3,000 updates, 197M tokens at batch size 64
 
 
-def full_batch(num_sequences, updates, every=25, **changes):
+def full_batch(
+    num_sequences: int, updates: int, every: int = 25, **changes: object
+) -> TrainConfig:
     """Full-batch gradient descent on the first `num_sequences` training sequences.
 
     Every update uses all of them, so one epoch is one update. lambda_max is
@@ -24,11 +32,11 @@ def full_batch(num_sequences, updates, every=25, **changes):
     override any setting, e.g. learning_rate=0.02 or optimizer_name="adamw".
     """
     optimizer_name = changes.get("optimizer_name", "sgd")
-    settings = dict(
+    config = TrainConfig(
         num_train_sequences=num_sequences,
         batch_size=num_sequences,
         num_epochs=float(updates),
-        optimizer_name=optimizer_name,
+        optimizer_name="sgd",
         # plain gradient descent for sgd (its default beta1 is momentum); AdamW keeps 0.9
         beta1=0.0 if optimizer_name == "sgd" else TrainConfig.beta1,
         lr_schedule="constant",
@@ -40,11 +48,10 @@ def full_batch(num_sequences, updates, every=25, **changes):
         + (MetricLogger(AFTER_BACKWARD, SharpnessLogger(every=every)),),
         wandb_tags=(EXPERIMENT_KEY,),
     )
-    settings.update(changes)
-    return TrainConfig(**settings)
+    return _replace_config(config, changes)
 
 
-def measurement_steps(batch_size):
+def measurement_steps(batch_size: int) -> list[int]:
     """Every 16 updates to update 208, then every 100 to 1,500, then every 300, at
     batch size 64; other batch sizes measure at the same token counts."""
     at_64 = [*range(0, 209, 16), *range(300, 1501, 100), *range(1800, 3001, 300)]
@@ -52,14 +59,16 @@ def measurement_steps(batch_size):
     return sorted({round(u * 64 / batch_size) for u in at_64} & set(range(total)))
 
 
-def minibatch(batch_size=64, **changes):
+def minibatch(
+    batch_size: int = 64, **changes: object
+) -> TrainConfig:
     """The course recipe with a constant learning rate after warmup, cut at 0.32
     epochs, measuring the preconditioned sharpness on 64 held-out sequences.
 
     Warmup is 3.125% of the run: 93 updates at batch size 64, and the same
     6M tokens at every batch size.
     """
-    settings = dict(
+    config = TrainConfig(
         num_epochs=FRACTION,
         warmup_percent=0.03125,
         lr_schedule="wsd0.0",
@@ -70,8 +79,18 @@ def minibatch(batch_size=64, **changes):
             steps=measurement_steps(batch_size), probe="heldout", kinds=("pre",))),),
         wandb_tags=(EXPERIMENT_KEY,),
     )
-    settings.update(changes)
-    return TrainConfig(**settings)
+    return _replace_config(config, changes)
+
+
+def _replace_config(
+    config: TrainConfig, changes: Mapping[str, object]
+) -> TrainConfig:
+    """Apply any TrainConfig field override through dataclass validation.
+
+    This dynamic boundary preserves the helpers' support for every config
+    field; mypy cannot express dataclasses.replace's field checks from a mapping.
+    """
+    return replace(config, **cast(Any, changes))
 
 
 # Part (a): full-batch training.
@@ -93,7 +112,7 @@ RUNS = FULL_BATCH_RUNS + MINIBATCH_RUNS
 # override, e.g. minibatch(batch_size=256) or minibatch(learning_rate=1e-3).
 
 
-def main():
+def main() -> None:
     launch_training_jobs(RUNS)
 
 

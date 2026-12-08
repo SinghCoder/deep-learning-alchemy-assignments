@@ -1,17 +1,21 @@
 """P1: analyze the supplied parameter suite; compare the A5 architectures."""
 
+from pathlib import Path
+from ._types import ParameterRun
+from modeling import AutoregressiveLM
+
 from .common import Config, runs
 from .analysis import power_law, predict
 
 
-def comparisons(architecture):
+def comparisons(architecture: str) -> list[Config]:
     return [
         Config(name=f'{architecture}-lr{lr:g}', architecture=architecture, lr=lr)
         for lr in (0.001, 0.003, 0.01)
     ]
 
 
-def plot_parameters(output='plots/a6_generalization/parameters.png'):
+def plot_parameters(output: str | Path = 'plots/a6_generalization/parameters.png') -> dict[str, float]:
     import matplotlib
 
     matplotlib.use('Agg')
@@ -62,7 +66,7 @@ def plot_parameters(output='plots/a6_generalization/parameters.png'):
     return fit
 
 
-def load_model(row, root=None):
+def load_model(row: ParameterRun, root: str | Path | None = None) -> AutoregressiveLM:
     import torch
     from .common import reference
     from .models import build

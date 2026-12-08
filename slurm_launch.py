@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from pprint import pformat
+from typing import Iterable
 
 from utils import USER_CONFIG, extract_import_statement, get_user
 
@@ -161,13 +162,13 @@ wait "$child_pid"
 """
 
 
-def slurm_config_value(name):
+def slurm_config_value(name: str) -> str:
     if name in LOCAL_SLURM_CONFIG and LOCAL_SLURM_CONFIG[name] is not None:
         return str(LOCAL_SLURM_CONFIG[name])
     return str(getattr(USER_CONFIG, name))
 
 
-def queue_info(queue):
+def queue_info(queue: str) -> tuple[str | None, str | None, str]:
     if queue not in QUEUE_CONFIGS:
         raise ValueError(
             f"Invalid queue {queue!r}. Add it to QUEUE_CONFIGS at the top of "
@@ -181,15 +182,15 @@ def queue_info(queue):
     )
 
 
-def account_directive(account):
+def account_directive(account: str | None) -> str:
     return f"#SBATCH --account={account}" if account else ""
 
 
-def partition_directive(partition):
+def partition_directive(partition: str | None) -> str:
     return f"#SBATCH --partition={partition}" if partition else ""
 
 
-def gpu_directive(gpus, gpu_request):
+def gpu_directive(gpus: int, gpu_request: str | None) -> str:
     if gpu_request == "gpus-per-task":
         return f"#SBATCH --gpus-per-task={gpus}"
     if gpu_request == "gres":
@@ -199,7 +200,7 @@ def gpu_directive(gpus, gpu_request):
     raise ValueError(f"Invalid gpu_request {gpu_request!r}. Use 'gpus-per-task' or 'gres'.")
 
 
-def _safe_name(text):
+def _safe_name(text: str) -> str:
     safe_name = (
         text.replace("(", "_")
         .replace(")", "_")
@@ -211,7 +212,7 @@ def _safe_name(text):
     return "".join(c for c in safe_name if c.isalnum() or c in "_-")
 
 
-def _script_name(label, hash_input):
+def _script_name(label: str, hash_input: str) -> str:
     safe_name = _safe_name(label)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     call_hash = hashlib.sha1(hash_input.encode("utf-8")).hexdigest()[:8]
@@ -220,31 +221,31 @@ def _script_name(label, hash_input):
     return str(Path(slurm_config_value("temp_script_dir")) / f"{prefix}_{safe_suffix}.py")
 
 
-def get_script_name(function_call):
+def get_script_name(function_call: str) -> str:
     return _script_name(function_call, function_call)
 
 
-def get_array_script_name(function_calls):
+def get_array_script_name(function_calls: list[str]) -> str:
     return _script_name(
         f"array_{len(function_calls)}_function_calls",
         "\n".join(function_calls),
     )
 
 
-def exclude_directive():
+def exclude_directive() -> str:
     exclude = slurm_config_value("slurm_exclude")
     if exclude:
         return f"#SBATCH --exclude={exclude}"
     return ""
 
 
-def dependency_directive(dependency):
+def dependency_directive(dependency: str | None) -> str:
     if dependency:
         return f"#SBATCH --dependency={dependency}"
     return ""
 
 
-def submit_script(script):
+def submit_script(script: str) -> str | None:
     result = subprocess.run(
         ["sbatch"],
         input=script,
@@ -260,7 +261,14 @@ def submit_script(script):
     return match.group(1) if match else None
 
 
-def launch_job(function_call, queue, gpus, mem=None, cpus=16, dependency=None):
+def launch_job(
+    function_call: str,
+    queue: str,
+    gpus: int,
+    mem: int | None = None,
+    cpus: int = 16,
+    dependency: str | None = None,
+) -> str | None:
     script_name = get_script_name(function_call)
     import_statement = extract_import_statement()
     account, partition, gpu_request = queue_info(queue)
@@ -289,14 +297,14 @@ def launch_job(function_call, queue, gpus, mem=None, cpus=16, dependency=None):
 
 
 def launch_job_array(
-    function_calls,
-    queue,
-    gpus,
-    mem=None,
-    cpus=16,
-    max_concurrent=None,
-    dependency=None,
-):
+    function_calls: Iterable[str],
+    queue: str,
+    gpus: int,
+    mem: int | None = None,
+    cpus: int = 16,
+    max_concurrent: int | None = None,
+    dependency: str | None = None,
+) -> str | None:
     function_calls = list(function_calls)
     if not function_calls:
         raise ValueError("launch_job_array requires at least one function call.")

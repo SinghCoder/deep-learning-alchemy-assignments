@@ -1,12 +1,14 @@
 """P4(a): 30k at 1/4/16 passes. P4(b): four target pools at 16 passes."""
 
+from typing import Literal
+
 from .common import Config, SAMPLE_COUNTS, PASSES
 
 INITIALIZATIONS = ('random', 'related', 'dclm', 'noise')
 ADAPTATIONS = ('full', 'toward_initialization', 'frozen_head', 'frozen_body')
 
 
-def config(initialization='related', ntrain=30000, epochs=16, lr=1e-5, wd=0.0, adaptation='full'):
+def config(initialization: str = 'related', ntrain: int = 30000, epochs: int = 16, lr: float = 1e-5, wd: float = 0.0, adaptation: str = 'full') -> Config:
     if ntrain not in SAMPLE_COUNTS or epochs not in PASSES:
         raise ValueError('Use 1k/3k/10k/30k chunks and 1/4/16 passes.')
     if initialization not in INITIALIZATIONS or adaptation not in ADAPTATIONS:
@@ -22,7 +24,7 @@ def config(initialization='related', ntrain=30000, epochs=16, lr=1e-5, wd=0.0, a
     )
 
 
-def sample_scaling(initialization='related', lr=1e-5, wd=0.0):
+def sample_scaling(initialization: str = 'related', lr: float = 1e-5, wd: float = 0.0) -> list[Config]:
     """Part 4(b): full fine-tuning at 16 passes for each sample count."""
     return [config(initialization, ntrain=n, epochs=16, lr=lr, wd=wd) for n in SAMPLE_COUNTS]
 

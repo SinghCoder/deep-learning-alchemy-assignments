@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass
+from typing import TypedDict, cast
 
 import torch
 
@@ -14,6 +15,36 @@ DEFAULT_CONTEXT_LENGTH = 1024
 DEFAULT_MAX_POSITION_EMBEDDINGS = 131_072
 # Allowed depths of transformers - 4 to 18.
 DEPTHS = range(4, 19)
+
+
+class _RequiredLMConfigData(TypedDict):
+    """Required serialized language-model shape fields."""
+
+    # Stable identifier such as d8.
+    name: str
+    # Number of distinct token IDs.
+    vocab_size: int
+    # Maximum tokens processed per sequence.
+    context_length: int
+    # Residual stream width.
+    hidden_size: int
+    # Feed-forward network width.
+    intermediate_size: int
+    # Number of transformer blocks.
+    num_hidden_layers: int
+    # Number of query heads per block.
+    num_attention_heads: int
+    # Number of shared key/value heads per block.
+    num_key_value_heads: int
+
+
+class LMConfigData(_RequiredLMConfigData, total=False):
+    """Serialized LMConfig fields; optional keys retain constructor defaults."""
+
+    # Width of each attention head.
+    head_dim: int
+    # Maximum rotary position supported by the model.
+    max_position_embeddings: int
 
 
 @dataclass(frozen=True)
@@ -33,7 +64,7 @@ class LMConfig:
     head_dim: int = 64
     max_position_embeddings: int = DEFAULT_MAX_POSITION_EMBEDDINGS
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.hidden_size != self.num_attention_heads * self.head_dim:
             raise ValueError(
                 "hidden_size must equal num_attention_heads * head_dim: "
@@ -54,30 +85,46 @@ class LMConfig:
                 f"{self.context_length} > {self.max_position_embeddings}"
             )
 
-    def to_dict(self):
-        return asdict(self)
+    def to_dict(self) -> LMConfigData:
+        return cast(LMConfigData, asdict(self))
 
     @classmethod
-    def from_dict(cls, data):
-        fields = cls.__dataclass_fields__
-        return cls(**{key: data[key] for key in fields if key in data})
+    def from_dict(cls, data: LMConfigData) -> "LMConfig":
+        return cls(
+            name=data["name"],
+            vocab_size=data["vocab_size"],
+            context_length=data["context_length"],
+            hidden_size=data["hidden_size"],
+            intermediate_size=data["intermediate_size"],
+            num_hidden_layers=data["num_hidden_layers"],
+            num_attention_heads=data["num_attention_heads"],
+            num_key_value_heads=data["num_key_value_heads"],
+            head_dim=data.get("head_dim", 64),
+            max_position_embeddings=data.get(
+                "max_position_embeddings", DEFAULT_MAX_POSITION_EMBEDDINGS
+            ),
+        )
 
 
-def model_dtype_for_precision(precision):
+def model_dtype_for_precision(precision: str) -> torch.dtype:
     validate_precision(precision)
     if precision == "bf16":
         return torch.bfloat16
     return torch.float32
 
 
-def validate_precision(precision):
+def validate_precision(precision: str) -> None:
     if precision not in VALID_PRECISIONS:
         raise ValueError(
             f"Invalid precision={precision!r}. Expected one of {sorted(VALID_PRECISIONS)}."
         )
 
 
-def depth_model_config(depth, vocab_size=DEFAULT_VOCAB_SIZE, context_length=DEFAULT_CONTEXT_LENGTH):
+def depth_model_config(
+    depth: int,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    context_length: int = DEFAULT_CONTEXT_LENGTH,
+) -> LMConfig:
     # width/depth ratio is fixed at 64 here.
     hidden_size = 64 * depth
     head_dim = 64
@@ -99,9 +146,9 @@ MODEL_CONFIGS = {f"d{depth}": depth_model_config(depth) for depth in DEPTHS}
 
 
 def resolve_model_config(
-    model_name=None,
-    model_config=None,
-):
+    model_name: str | None = None,
+    model_config: LMConfig | None = None,
+) -> LMConfig:
     if model_config is not None:
         return model_config
     if model_name is None:

@@ -3,6 +3,8 @@
     uv run python -m experiments.a3_optimization.p2_river_valley
 """
 
+from __future__ import annotations
+
 from modal_train import launch_training_jobs
 from train import TrainConfig
 
@@ -46,7 +48,7 @@ RUNS = SCHEDULE_RUNS + REWARM_RUNS + HORIZON_FREE_RUNS
 # (e.g. linear with a smaller num_train_sequences) at each budget.
 
 
-def main():
+def main() -> None:
     launch_training_jobs(RUNS)
 
 

@@ -2,17 +2,18 @@ import math
 import re
 
 import torch
+from torch.optim import Optimizer
 from torch.optim.lr_scheduler import _LRScheduler
 
 
 class WarmupCosineScheduler(_LRScheduler):
-    def __init__(self, optimizer, warmup_steps, total_steps, min_lr=0.0):
+    def __init__(self, optimizer: Optimizer, warmup_steps: int, total_steps: int, min_lr: float = 0.0) -> None:
         self.warmup_steps = warmup_steps
         self.total_steps = total_steps
         self.min_lr = min_lr
         super().__init__(optimizer)
 
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         step = self.last_epoch
         if step < self.warmup_steps:
             return [base_lr * (step / self.warmup_steps) for base_lr in self.base_lrs]
@@ -23,13 +24,13 @@ class WarmupCosineScheduler(_LRScheduler):
 
 
 class WarmupLinearDecayScheduler(_LRScheduler):
-    def __init__(self, optimizer, warmup_steps, total_steps, min_lr=0.0):
+    def __init__(self, optimizer: Optimizer, warmup_steps: int, total_steps: int, min_lr: float = 0.0) -> None:
         self.warmup_steps = warmup_steps
         self.total_steps = total_steps
         self.min_lr = min_lr
         super().__init__(optimizer)
 
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         step = self.last_epoch
         if step < self.warmup_steps:
             return [base_lr * (step / self.warmup_steps) for base_lr in self.base_lrs]
@@ -39,7 +40,7 @@ class WarmupLinearDecayScheduler(_LRScheduler):
 
 
 class WarmupStableDecayScheduler(_LRScheduler):
-    def __init__(self, optimizer, warmup_steps, total_steps, decay_fraction, min_lr=0.0):
+    def __init__(self, optimizer: Optimizer, warmup_steps: int, total_steps: int, decay_fraction: float, min_lr: float = 0.0) -> None:
         self.warmup_steps = warmup_steps
         self.total_steps = total_steps
         self.decay_steps = int(total_steps * decay_fraction)
@@ -47,7 +48,7 @@ class WarmupStableDecayScheduler(_LRScheduler):
         self.min_lr = min_lr
         super().__init__(optimizer)
 
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         step = self.last_epoch
         if step < self.warmup_steps:
             return [base_lr * (step / self.warmup_steps) for base_lr in self.base_lrs]
@@ -59,19 +60,19 @@ class WarmupStableDecayScheduler(_LRScheduler):
 
 
 class ConstantScheduler(_LRScheduler):
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         return list(self.base_lrs)
 
 
 class StepScheduler(_LRScheduler):
     """Constant learning rate, multiplied by `factor` from step `at` on (no warmup)."""
 
-    def __init__(self, optimizer, at, factor):
+    def __init__(self, optimizer: Optimizer, at: int, factor: float) -> None:
         self.at = at
         self.factor = factor
         super().__init__(optimizer)
 
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         scale = self.factor if self.last_epoch >= self.at else 1.0
         return [base_lr * scale for base_lr in self.base_lrs]
 
@@ -79,13 +80,13 @@ class StepScheduler(_LRScheduler):
 class WarmupInverseSqrtScheduler(_LRScheduler):
     """Vaswani et al. (2017): min(t / w, sqrt(w / t)), independent of the horizon."""
 
-    def __init__(self, optimizer, warmup_steps):
+    def __init__(self, optimizer: Optimizer, warmup_steps: int) -> None:
         if warmup_steps <= 0:
             raise ValueError("invsqrt needs a positive warmup length.")
         self.warmup_steps = warmup_steps
         super().__init__(optimizer)
 
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         step = self.last_epoch
         multiplier = min(step / self.warmup_steps, math.sqrt(self.warmup_steps / max(step, 1)))
         return [base_lr * multiplier for base_lr in self.base_lrs]
@@ -94,7 +95,7 @@ class WarmupInverseSqrtScheduler(_LRScheduler):
 class WarmupCosineRestartsScheduler(_LRScheduler):
     """SGDR (Loshchilov and Hutter, 2017): repeated cosine cycles of `cycle_steps` updates."""
 
-    def __init__(self, optimizer, warmup_steps, cycle_steps, min_lr_ratio=0.0):
+    def __init__(self, optimizer: Optimizer, warmup_steps: int, cycle_steps: int, min_lr_ratio: float = 0.0) -> None:
         if cycle_steps <= 0:
             raise ValueError("sgdr needs a positive cycle length.")
         self.warmup_steps = warmup_steps
@@ -102,7 +103,7 @@ class WarmupCosineRestartsScheduler(_LRScheduler):
         self.min_lr_ratio = min_lr_ratio
         super().__init__(optimizer)
 
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         step = self.last_epoch
         if step < self.warmup_steps:
             return [base_lr * (step / self.warmup_steps) for base_lr in self.base_lrs]
@@ -112,7 +113,7 @@ class WarmupCosineRestartsScheduler(_LRScheduler):
         return [base_lr * multiplier for base_lr in self.base_lrs]
 
 
-def dip_multiplier(progress, dip):
+def dip_multiplier(progress: float, dip: tuple[float, float, float, float]) -> float:
     """Linear decay from 1 to `scale` over [start, bottom], then back to 1 by `end`."""
     start, bottom, end, scale = dip
     if progress <= start or progress >= end:
@@ -127,26 +128,26 @@ def dip_multiplier(progress, dip):
 class DipScheduler(_LRScheduler):
     """Multiply another schedule by a temporary dip, given as fractions of training."""
 
-    def __init__(self, optimizer, base_scheduler, total_steps, dip):
+    def __init__(self, optimizer: Optimizer, base_scheduler: _LRScheduler, total_steps: int, dip: tuple[float, float, float, float]) -> None:
         self.base_scheduler = base_scheduler
         self.total_steps = total_steps
         self.dip = dip
         super().__init__(optimizer)
 
-    def get_lr(self):
+    def get_lr(self) -> list[float]:
         self.base_scheduler.last_epoch = self.last_epoch
         multiplier = dip_multiplier(self.last_epoch / self.total_steps, self.dip)
         return [lr * multiplier for lr in self.base_scheduler.get_lr()]
 
 
 def build_scheduler(
-    optimizer,
-    lr_schedule,
-    warmup_steps,
-    total_steps,
-    min_lr_ratio=0.0,
-    lr_dip=None,
-):
+    optimizer: Optimizer,
+    lr_schedule: str,
+    warmup_steps: int,
+    total_steps: int,
+    min_lr_ratio: float = 0.0,
+    lr_dip: tuple[float, float, float, float] | None = None,
+) -> _LRScheduler:
     scheduler = _build_base_scheduler(
         optimizer, lr_schedule, warmup_steps, total_steps, min_lr_ratio
     )
@@ -155,7 +156,13 @@ def build_scheduler(
     return DipScheduler(optimizer, scheduler, total_steps, lr_dip)
 
 
-def _build_base_scheduler(optimizer, lr_schedule, warmup_steps, total_steps, min_lr_ratio):
+def _build_base_scheduler(
+    optimizer: Optimizer,
+    lr_schedule: str,
+    warmup_steps: int,
+    total_steps: int,
+    min_lr_ratio: float,
+) -> _LRScheduler:
     if lr_schedule == "invsqrt":
         return WarmupInverseSqrtScheduler(optimizer, warmup_steps=warmup_steps)
     if lr_schedule.startswith("sgdr"):
@@ -196,7 +203,7 @@ def _build_base_scheduler(optimizer, lr_schedule, warmup_steps, total_steps, min
     raise ValueError(f"Unknown lr_schedule: {lr_schedule}")
 
 
-def set_scheduler_to_completed_steps(scheduler, completed_steps):
+def set_scheduler_to_completed_steps(scheduler: _LRScheduler, completed_steps: int) -> None:
     scheduler.last_epoch = completed_steps
     if hasattr(scheduler, "_step_count"):
         scheduler._step_count = completed_steps + 1

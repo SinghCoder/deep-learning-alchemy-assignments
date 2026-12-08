@@ -11,6 +11,8 @@ STEPS (step 0 is rebuilt from the run's seed):
 weights unless you set `keep_checkpoint_steps`.
 """
 
+from __future__ import annotations
+
 import json
 import os
 from dataclasses import fields
@@ -22,6 +24,7 @@ import torch
 
 import train as train_module
 from model_config import LMConfig
+from optimizers import build_optimizer as create_optimizer
 from sharpness_logging import heldout_rows
 from train import TrainConfig, build_model, training_run_name
 from utils import MODEL_DIR
@@ -41,7 +44,7 @@ FINAL_STEP = 9375
 VALIDATION_ROWS = 64
 
 
-def run_dir(run):
+def run_dir(run: str | Path | TrainConfig) -> Path:
     """Directory of a shipped run ("adamw", "sgdm"), one of your runs, or a path."""
     if isinstance(run, TrainConfig):
         run = training_run_name(run)
@@ -59,7 +62,7 @@ def run_dir(run):
     return path
 
 
-def train_config(run):
+def train_config(run: str | Path | TrainConfig) -> TrainConfig:
     """The TrainConfig a run was trained with, rebuilt from its metadata.json."""
     meta = json.loads((run_dir(run) / "metadata.json").read_text())
     known = {f.name for f in fields(TrainConfig)}
@@ -69,7 +72,12 @@ def train_config(run):
     return TrainConfig(model_config=LMConfig.from_dict(meta["model_config"]), **keep)
 
 
-def load(run, step=FINAL_STEP, device="cuda", optimizer=False):
+def load(
+    run: str | Path | TrainConfig,
+    step: int = FINAL_STEP,
+    device: str | torch.device = "cuda",
+    optimizer: bool = False,
+) -> tuple[torch.nn.Module, torch.optim.Optimizer | None, TrainConfig]:
     """(model, optimizer or None, config) at `step` of `run`, model in eval mode, FP32.
 
     Step 0 is rebuilt from the run's model seed (initialization runs on the CPU, so it
@@ -98,25 +106,34 @@ def load(run, step=FINAL_STEP, device="cuda", optimizer=False):
     return model, opt, config
 
 
-def build_optimizer(model, config):
-    return train_module.build_optimizer(
-        model, optimizer_name=config.optimizer_name, learning_rate=config.learning_rate,
-        weight_decay=config.weight_decay, beta1=config.beta1, beta2=config.beta2)
+def build_optimizer(model: torch.nn.Module, config: TrainConfig) -> torch.optim.Optimizer:
+    return create_optimizer(
+        model,
+        optimizer_name=config.optimizer_name,
+        learning_rate=config.learning_rate,
+        weight_decay=config.weight_decay,
+        beta1=config.beta1,
+        beta2=config.beta2,
+    )
 
 
 @cache
-def _probe_rows():
+def _probe_rows() -> torch.Tensor:
     return heldout_rows(TrainConfig())
 
 
-def probe(device="cuda"):
+def probe(device: str | torch.device = "cuda") -> torch.Tensor:
     """The fixed probe: the 64 held-out training-source sequences of Problem 3
     (sharpness_logging.heldout_rows), which no run in this assignment trains on.
     Every measurement uses all 64 rows."""
     return _probe_rows().to(device)
 
 
-def validation_rows(config, device="cuda", rows=VALIDATION_ROWS):
+def validation_rows(
+    config: TrainConfig,
+    device: str | torch.device = "cuda",
+    rows: int = VALIDATION_ROWS,
+) -> torch.Tensor:
     """The first `rows` validation sequences, for quick loss checks during continuations."""
     _, val = train_module.load_train_and_val_datasets(config)
     return torch.from_numpy(np.asarray(val["val"].tokens[:rows], dtype=np.int64)).to(device)
