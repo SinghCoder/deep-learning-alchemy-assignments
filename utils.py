@@ -15,9 +15,10 @@ from model_config import validate_precision
 REPO_ROOT = Path(__file__).resolve().parent
 
 # Student-facing configuration. Most students only edit these three lines.
-CONFIG_MODAL_ENVIRONMENT = "YOUR_MODAL_ENVIRONMENT"
-CONFIG_WANDB_ENTITY = "YOUR_WANDB_USERNAME_OR_TEAM"
-CONFIG_WANDB_PROJECT = "assignments"
+CONFIG_MODAL_ENVIRONMENT = "harpinder-dl"
+CONFIG_WANDB_ENTITY = "singhcoder-"
+CONFIG_WANDB_PROJECT = "deep-learning-alchemy-assignments"
+MODAL_SHARED_DATA_ENVIRONMENT = CONFIG_MODAL_ENVIRONMENT
 
 # Non-Modal users only: advanced local path overrides.
 # Leave these as None to use the default local directories.
